@@ -1,5 +1,8 @@
 .git
 **/target
+**/node_modules
+**/build
+apps/control-plane/data/
 **/.DS_Store
 **/.env
 addons/
