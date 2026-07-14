@@ -1,7 +1,7 @@
 use std::error::Error;
 use reqwest::StatusCode;
 use tracing::{info, warn};
-use nt_proto::packet::Packet;
+use godot_relay_protocol::packet::Packet;
 use crate::config::loader::Config;
 use crate::relay::apps::Apps;
 use crate::relay::clients::{ClientState, Clients};

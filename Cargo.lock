@@ -415,6 +415,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "godot_relay_client"
+version = "0.1.0"
+dependencies = [
+ "godot",
+ "godot_relay_protocol",
+ "paperudp",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "godot_relay_protocol"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "godot_relay_server"
+version = "0.1.0"
+dependencies = [
+ "dotenvy",
+ "godot_relay_protocol",
+ "paperudp",
+ "rand 0.10.0",
+ "reqwest",
+ "thiserror 2.0.18",
+ "tokio",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "h2"
 version = "0.4.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -831,39 +864,6 @@ name = "nanoserde-derive"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a846cbc04412cf509efcd8f3694b114fc700a035fb5a37f21517f9fb019f1ebc"
-
-[[package]]
-name = "nt_client"
-version = "0.1.0"
-dependencies = [
- "godot",
- "nt_proto",
- "paperudp",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "nt_proto"
-version = "0.1.0"
-dependencies = [
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "nt_server"
-version = "0.1.0"
-dependencies = [
- "dotenvy",
- "nt_proto",
- "paperudp",
- "rand 0.10.0",
- "reqwest",
- "thiserror 2.0.18",
- "tokio",
- "toml",
- "tracing",
- "tracing-subscriber",
-]
 
 [[package]]
 name = "nu-ansi-term"

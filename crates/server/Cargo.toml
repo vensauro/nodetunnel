@@ -1,10 +1,10 @@
 [package]
-name = "nt_server"
+name = "godot_relay_server"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-nt_proto = { path = "../protocol" }
+godot_relay_protocol = { path = "../protocol" }
 tokio = { version = "1", features = ["full"] }
 toml = "0.9.8"
 thiserror = "2.0.17"

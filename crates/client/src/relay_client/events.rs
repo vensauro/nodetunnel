@@ -1,4 +1,4 @@
-use nt_proto::packet::RoomInfo;
+use godot_relay_protocol::packet::RoomInfo;
 use crate::transport::common::Channel;
 
 #[derive(Debug)]

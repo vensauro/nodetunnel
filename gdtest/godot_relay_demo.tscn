@@ -1,11 +1,11 @@
 [gd_scene format=3 uid="uid://dcqmot8cjdx2q"]
 
-[ext_resource type="Script" uid="uid://bqhofdcriapao" path="res://nt_client_demo.gd" id="1_euysb"]
+[ext_resource type="Script" uid="uid://bqhofdcriapao" path="res://godot_relay_demo.gd" id="1_euysb"]
 
 [sub_resource type="LabelSettings" id="LabelSettings_1fx1l"]
 font_size = 74
 
-[node name="NodeTunnel Demo" type="Node2D" unique_id=1031598394]
+[node name="Godot Relay Demo" type="Node2D" unique_id=1031598394]
 script = ExtResource("1_euysb")
 
 [node name="UI" type="CanvasLayer" parent="." unique_id=578294038]
@@ -20,7 +20,7 @@ grow_vertical = 2
 [node name="Title" type="Label" parent="UI/Menu" unique_id=1187819005]
 layout_mode = 2
 size_flags_horizontal = 4
-text = "NodeTunnel"
+text = "Godot Relay"
 label_settings = SubResource("LabelSettings_1fx1l")
 
 [node name="Host" type="Button" parent="UI/Menu" unique_id=1997521107]

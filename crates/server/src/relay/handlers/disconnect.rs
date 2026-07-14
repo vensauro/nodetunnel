@@ -1,5 +1,5 @@
 use tracing::{info, warn};
-use nt_proto::packet::Packet;
+use godot_relay_protocol::packet::Packet;
 use crate::relay::apps::Apps;
 use crate::relay::clients::{ClientState, Clients};
 use crate::relay::handlers::room::RoomHandler;

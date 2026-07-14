@@ -7,11 +7,11 @@
 .idea/
 
 # Built binaries
-addons/nodetunnel/bin/*.so
-addons/nodetunnel/bin/*.dll
-addons/nodetunnel/bin/*.dylib
-addons/nodetunnel/bin/*.d
-addons/nodetunnel/bin/*.rlib
+addons/godot_relay/bin/*.so
+addons/godot_relay/bin/*.dll
+addons/godot_relay/bin/*.dylib
+addons/godot_relay/bin/*.d
+addons/godot_relay/bin/*.rlib
 
 # Rust build artifacts
 **/target

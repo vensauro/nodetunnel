@@ -3,7 +3,7 @@ services:
     build:
       context: ../..
       dockerfile: crates/server/Dockerfile
-    image: nt_server
+    image: godot-relay-server:local
     ports:
       - "8080:8080/udp"
     env_file:

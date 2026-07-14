@@ -1,10 +1,10 @@
-mod node_tunnel_peer;
+mod godot_relay_peer;
 mod relay_client;
 mod transport;
 
 use godot::prelude::*;
 
-struct NodeTunnel;
+struct GodotRelay;
 
 #[gdextension]
-unsafe impl ExtensionLibrary for NodeTunnel {}
+unsafe impl ExtensionLibrary for GodotRelay {}

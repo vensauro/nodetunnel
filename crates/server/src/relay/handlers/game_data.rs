@@ -1,5 +1,5 @@
 use tracing::warn;
-use nt_proto::packet::Packet;
+use godot_relay_protocol::packet::Packet;
 use crate::relay::apps::Apps;
 use crate::udp::common::TransferChannel;
 use crate::udp::paper_interface::PaperInterface;

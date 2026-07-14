@@ -15,11 +15,11 @@ RUN cargo fetch
 
 COPY crates/ crates/
 
-RUN cargo build --release -p nt_server
+RUN cargo build --release -p godot_relay_server
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /app/target/release/nt_server /usr/local/bin/app
+COPY --from=builder /app/target/release/godot_relay_server /usr/local/bin/godot-relay-server
 WORKDIR /
 EXPOSE 8080/udp
-ENTRYPOINT ["/usr/local/bin/app"]
+ENTRYPOINT ["/usr/local/bin/godot-relay-server"]

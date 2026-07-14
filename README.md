@@ -11,6 +11,8 @@
   </picture>
 </p>
 
+<h1 align="center">Godot Relay</h1>
+
 <h2 align="center">
   A simple Godot addon that streamlines multiplayer
 </h2>
@@ -22,21 +24,21 @@
 - Perfect for indie games that don't want to manage dedicated servers
 
 ### Prerequisites
-- NodeTunnel is still in beta, you may encounter some issues.
+- Godot Relay is still in beta, you may encounter some issues.
 - Relay servers are a bulletproof way to connect behind NAT, but latency will always be higher than direct connection, and likely higher than a dedicated server.
-- NodeTunnel is built for session-based games (games like Lethal Company, Phasmophobia, etc.)
+- Godot Relay is built for session-based games (games like Lethal Company, Phasmophobia, etc.)
 
 ### Installation
-1. Download the latest release of NodeTunnel under [releases](https://github.com/NodeTunnel/godot-plugin/releases/latest)
-2. Download `nodetunnel.zip` if on Windows or Mac, **Linux users should download `nodetunnel.tar.gz`**
-3. Decompress the downloaded file and drag n' drop the `nodetunnel` folder into `res://addons` in Godot
-4. Make sure the NodeTunnel plugin is enabled in project settings
+1. Download the latest release of Godot Relay under the repository releases
+2. Download the platform archive for your operating system
+3. Decompress the downloaded file and drag the `godot_relay` folder into `res://addons` in Godot
+4. Make sure the Godot Relay plugin is enabled in project settings
 
-*In the future, I hope to get NodeTunnel on the Godot Asset Library!*
+*In the future, I hope to get Godot Relay on the Godot Asset Library!*
 
-## Using NodeTunnel
-NodeTunnel's API is very easy to use. Because NodeTunnel integrates with Godot's high-level multiplayer API, converting your `ENetMultiplayerPeer` setup is super simple. All of your game logic
-will work identically with NodeTunnel, and the only thing that needs changed is making connections. Here's a basic run-down of how it works.
+## Using Godot Relay
+Godot Relay's API is very easy to use. Because Godot Relay integrates with Godot's high-level multiplayer API, converting your `ENetMultiplayerPeer` setup is super simple. All of your game logic
+will work identically with Godot Relay, and the only thing that needs changed is making connections. Here's a basic run-down of how it works.
 
 ### Connecting to Relay Server
 Before hosting or joining a room, you must first connect and authenticate with a relay server. You can do this in a `_ready` function in a script where you handle multiplayer setup.
@@ -44,10 +46,10 @@ Here's an example:
 ```python
 # multiplayer_example.gd
 
-var peer: NodeTunnelPeer
+var peer: GodotRelayPeer
 
 func _ready() -> void:
-	peer = NodeTunnelPeer.new()
+	peer = GodotRelayPeer.new()
 	peer.connect_to_relay("45.33.64.148:8080", "my_random_app_id")
 	multiplayer.multiplayer_peer = peer
 	
@@ -62,7 +64,7 @@ After authenticating with the relay server, you may then host a room. Doing so i
 ```python
 # multiplayer_example.gd
 
-var peer: NodeTunnelPeer
+var peer: GodotRelayPeer
 
 func host_room() -> void:
 	peer.host_room(true, "My Room", 4)
@@ -78,7 +80,7 @@ After authenticating with the relay server, you may then join a room after recei
 ```python
 # multiplayer_example.gd
 
-var peer: NodeTunnelPeer
+var peer: GodotRelayPeer
 # Get this from a LineEdit or something
 var room_id: String
 
@@ -89,7 +91,7 @@ func join_room() -> void:
   var connected_room_id = await peer.room_connected
   print("Connected to room: ", connected_room_id)
 ```
-Notice that `NodeTunnelPeer.room_connected` runs on both hosting and joining clients.
+Notice that `GodotRelayPeer.room_connected` runs on both hosting and joining clients.
 
 ### Handling Errors
 Whenever the relay server encounters an error with a function the client called, it will emit the `error` signal. **It is highly recommended that you implement some sort of error handling.**
@@ -97,14 +99,14 @@ Here's a basic example that prints out any errors:
 ```python
 # multiplayer_example.gd
 
-var peer: NodeTunnelPeer
+var peer: GodotRelayPeer
 
 func _ready() -> void:
-	peer = NodeTunnelPeer.new()
+	peer = GodotRelayPeer.new()
 	
 	peer.error.connect(
 		func(error_msg):
-			push_error("NodeTunnel Error: ", error_msg)
+			push_error("Godot Relay Error: ", error_msg)
 	)
 	
 	peer.connect_to_relay("45.33.64.148:8080", "test_123213213")

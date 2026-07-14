@@ -1,7 +1,7 @@
 use crate::relay_client::events::RelayEvent;
 use std::cmp::PartialEq;
 use std::time::Duration;
-use nt_proto::packet::Packet;
+use godot_relay_protocol::packet::Packet;
 use crate::relay_client::error::RelayClientError;
 use crate::transport::client::{ClientEvent, ClientTransport};
 use crate::transport::common::{Channel};
@@ -112,7 +112,7 @@ impl RelayClient {
         self.send_packet(
             Packet::Authenticate {
                 app_id,
-                version: nt_proto::version::PROTOCOL_VERSION.to_string()
+                version: godot_relay_protocol::version::PROTOCOL_VERSION.to_string()
             },
             Channel::Reliable
         )?;

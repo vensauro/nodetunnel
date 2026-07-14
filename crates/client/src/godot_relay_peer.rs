@@ -34,7 +34,7 @@ enum ClientState {
 
 #[derive(GodotClass)]
 #[class(tool, base=MultiplayerPeerExtension)]
-struct NodeTunnelPeer {
+struct GodotRelayPeer {
     app_id: String,
     unique_id: i32,
     #[var]
@@ -54,7 +54,7 @@ struct NodeTunnelPeer {
 }
 
 #[godot_api]
-impl NodeTunnelPeer {
+impl GodotRelayPeer {
     #[signal]
     fn response_error(error_message: String);
 
@@ -75,13 +75,13 @@ impl NodeTunnelPeer {
             Ok(mut addrs) => match addrs.next() {
                 Some(a) => a,
                 None => {
-                    godot_error!("[NodeTunnel] DNS lookup returned no addresses: {}", relay_address);
+                    godot_error!("[GodotRelay] DNS lookup returned no addresses: {}", relay_address);
                     return Error::from(Error::ERR_CANT_CONNECT);
                 }
             },
             Err(e) => {
                 godot_error!(
-                "[NodeTunnel] Failed to resolve relay address {}: {}",
+                "[GodotRelay] Failed to resolve relay address {}: {}",
                 relay_address,
                 e
             );
@@ -92,7 +92,7 @@ impl NodeTunnelPeer {
         let transport = match ClientTransport::new(socket_addr) {
             Ok(t) => t,
             Err(e) => {
-                godot_error!("[NodeTunnel] Failed to create transport: {}", e);
+            godot_error!("[GodotRelay] Failed to create transport: {}", e);
                 return Error::from(
                     Error::ERR_CANT_CREATE
                 )
@@ -123,7 +123,7 @@ impl NodeTunnelPeer {
                 match self.relay_client.req_create_room(public, metadata.to_string()) {
                     Ok(_) => Error::OK,
                     Err(e) => {
-                        godot_error!("[NodeTunnel] Failed to create room: {}", e);
+                        godot_error!("[GodotRelay] Failed to create room: {}", e);
                         Error::from(Error::ERR_CANT_CREATE)
                     }
                 }
@@ -150,7 +150,7 @@ impl NodeTunnelPeer {
                 self.pending_operations.push(PendingOp::GetRooms);
             }
             _ => {
-                godot_error!("[NodeTunnel] Not connected to relay");
+                godot_error!("[GodotRelay] Not connected to relay");
             }
         }
 
@@ -174,7 +174,7 @@ impl NodeTunnelPeer {
                 match self.relay_client.req_join_room(host_id, metadata.to_string()) {
                     Ok(_) => Error::OK,
                     Err(e) => {
-                        godot_error!("[NodeTunnel] Failed to join room: {}", e);
+                        godot_error!("[GodotRelay] Failed to join room: {}", e);
                         Error::from(Error::ERR_CANT_CREATE)
                     }
                 }
@@ -193,7 +193,7 @@ impl NodeTunnelPeer {
         match self.relay_client.req_update_room(&self.room_id.to_string(), &metadata) {
             Ok(_) => Error::OK,
             Err(e) => {
-                godot_error!("[NodeTunnel] Failed to update room: {}", e);
+                    godot_error!("[GodotRelay] Failed to update room: {}", e);
                 Error::from(Error::ERR_CANT_CREATE)
             }
         }
@@ -202,17 +202,17 @@ impl NodeTunnelPeer {
     fn handle_relay_event(&mut self, event: RelayEvent) {
         match event {
             RelayEvent::ConnectedToServer => {
-                godot_print!("[NodeTunnel] Client connected to relay server");
+                godot_print!("[GodotRelay] Client connected to relay server");
 
                 match self.relay_client.req_auth(self.app_id.clone()) {
                     Err(e) => {
-                        godot_error!("[NodeTunnel] Failed to authenticate: {}", e);
+                        godot_error!("[GodotRelay] Failed to authenticate: {}", e);
                     }
                     _ => {}
                 }
             },
             RelayEvent::Authenticated => {
-                godot_print!("[NodeTunnel] Client authenticated with relay server");
+                godot_print!("[GodotRelay] Client authenticated with relay server");
 
                 self.client_state = ClientState::Authenticated;
 
@@ -222,24 +222,24 @@ impl NodeTunnelPeer {
                     match op {
                         PendingOp::HostRoom { public, metadata } => {
                             if let Err(e) = self.relay_client.req_create_room(public, metadata) {
-                                godot_error!("[NodeTunnel] Failed to create room: {}", e);
+                                godot_error!("[GodotRelay] Failed to create room: {}", e);
                             }
                         }
                         PendingOp::JoinRoom { host_id, metadata } => {
                             if let Err(e) = self.relay_client.req_join_room(host_id, metadata) {
-                                godot_error!("[NodeTunnel] Failed to join room: {}", e);
+                                godot_error!("[GodotRelay] Failed to join room: {}", e);
                             }
                         }
                         PendingOp::GetRooms => {
                             if let Err(e) = self.relay_client.req_rooms() {
-                                godot_error!("[NodeTunnel] Failed to request room list: {}", e);
+                                godot_error!("[GodotRelay] Failed to request room list: {}", e);
                             }
                         }
                     }
                 }
             }
             RelayEvent::RoomsReceived { rooms } => {
-                godot_print!("[NodeTunnel] Client fetched rooms");
+                godot_print!("[GodotRelay] Client fetched rooms");
 
                 let mut room_array = Array::new();
 
@@ -256,7 +256,7 @@ impl NodeTunnelPeer {
                 )
             }
             RelayEvent::RoomJoined { room_id, peer_id } => {
-                godot_print!("[NodeTunnel] Client connected to room");
+                godot_print!("[GodotRelay] Client connected to room");
                 self.connection_status = ConnectionStatus::CONNECTED;
                 self.unique_id = peer_id;
                 self.room_id = room_id.to_godot();
@@ -306,13 +306,13 @@ impl NodeTunnelPeer {
             },
             RelayEvent::ForceDisconnect => {
                 if self.connection_status == ConnectionStatus::CONNECTED {
-                    godot_warn!("[NodeTunnel] Client was forcibly disconnected from relay");
+                    godot_warn!("[GodotRelay] Client was forcibly disconnected from relay");
                     self.close();
                     self.signals().connection_lost().emit();
                 }
             },
             RelayEvent::Error { error_code, error_message } => {
-                godot_error!("[NodeTunnel] Relay error {}: {}", error_code, error_message);
+                godot_error!("[GodotRelay] Relay error {}: {}", error_code, error_message);
                 self.signals().response_error().emit(error_message);
             }
         }
@@ -320,7 +320,7 @@ impl NodeTunnelPeer {
 }
 
 #[godot_api]
-impl IMultiplayerPeerExtension for NodeTunnelPeer {
+impl IMultiplayerPeerExtension for GodotRelayPeer {
     fn init(base: Base<Self::Base>) -> Self {
         Self {
             app_id: "".to_string(),
@@ -385,7 +385,7 @@ impl IMultiplayerPeerExtension for NodeTunnelPeer {
 
     fn set_transfer_channel(&mut self, p_channel: i32) {
         if p_channel != 0 {
-            godot_warn!("[NodeTunnel] Set to invalid channel: {}", p_channel);
+            godot_warn!("[GodotRelay] Set to invalid channel: {}", p_channel);
         }
     }
 
@@ -430,7 +430,7 @@ impl IMultiplayerPeerExtension for NodeTunnelPeer {
                 }
             },
             Err(e) => {
-                godot_error!("[NodeTunnel] Relay error: {}", e);
+                godot_error!("[GodotRelay] Relay error: {}", e);
             }
         }
 
@@ -438,7 +438,7 @@ impl IMultiplayerPeerExtension for NodeTunnelPeer {
             match self.relay_client.send_game_data(peer, data, channel) {
                 Ok(_) => {},
                 Err(e) => {
-                    godot_error!("[NodeTunnel] Failed to send game data: {}", e);
+                    godot_error!("[GodotRelay] Failed to send game data: {}", e);
                 }
             }
         }
@@ -446,7 +446,7 @@ impl IMultiplayerPeerExtension for NodeTunnelPeer {
 
     fn close(&mut self) {
         if self.connection_status == ConnectionStatus::DISCONNECTED || !self.relay_client.is_connected() {
-            godot_warn!("[NodeTunnel] Attempted to close connection while disconnected");
+            godot_warn!("[GodotRelay] Attempted to close connection while disconnected");
             return;
         }
 
@@ -456,12 +456,12 @@ impl IMultiplayerPeerExtension for NodeTunnelPeer {
 
     fn disconnect_peer(&mut self, p_peer: i32, p_force: bool) {
         if !self.is_server() {
-            godot_warn!("[NodeTunnel] Non-host attempted to kick another peer");
+            godot_warn!("[GodotRelay] Non-host attempted to kick another peer");
             return;
         }
 
         if let Err(e) = self.relay_client.req_kick_peer(p_peer, p_force) {
-            godot_error!("[NodeTunnel] Failed to kick {p_peer} from room: {e}")
+            godot_error!("[GodotRelay] Failed to kick {p_peer} from room: {e}")
         }
     }
 
