@@ -1,17 +1,7 @@
-# Godot 4+ specific ignores
-.godot/
-/android/
-*.uid
+# Each subtree (relay-server/, godot-plugin/) keeps its own upstream .gitignore.
 
 # IDE
 .idea/
-
-# Built binaries
-addons/godot_relay/bin/*.so
-addons/godot_relay/bin/*.dll
-addons/godot_relay/bin/*.dylib
-addons/godot_relay/bin/*.d
-addons/godot_relay/bin/*.rlib
 
 # Rust build artifacts
 **/target

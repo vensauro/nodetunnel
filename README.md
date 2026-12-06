@@ -1,118 +1,40 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/d5091de1-874a-4ea6-afec-cf359401b1f0" />
-    <source media="(prefers-color-scheme: light)" srcset="https://github.com/user-attachments/assets/943bdb6f-4837-4054-8668-ad4023d2a567" />
-    <img
-      src="https://github.com/user-attachments/assets/943bdb6f-4837-4054-8668-ad4023d2a567"
-      alt="Logo"
-      width="500"
-      height="250"
-    />
-  </picture>
-</p>
+# Godot Relay (NodeTunnel fork)
 
-<h1 align="center">Godot Relay</h1>
+Monorepo for a self-hosted fork of [NodeTunnel](https://github.com/NodeTunnel):
+relay server, Godot plugin and a control plane.
 
-<h2 align="center">
-  A simple Godot addon that streamlines multiplayer
-</h2>
+| Path | What | Origin |
+|---|---|---|
+| `relay-server/` | Rust UDP relay server (rooms, join codes, limits) | subtree of `NodeTunnel/relay-server` |
+| `godot-plugin/` | Rust GDExtension `NodeTunnelPeer` + Godot addon | subtree of `NodeTunnel/godot-plugin` |
+| `apps/control-plane/` | Dashboard: accounts, app IDs, relay app validation | this fork |
 
-### Features
-- Peer-to-peer multiplayer without dedicated servers or port-forwarding
-- Works with Godot's high-level multiplayer API
-- Uses relay servers to route game data between peers
-- Perfect for indie games that don't want to manage dedicated servers
+Upstream names (`NodeTunnel`, `NodeTunnelPeer`) are kept on purpose for now,
+so upstream fixes can still be pulled in with few conflicts. The rename to
+Godot Relay / gdrelay happens once the fork diverges (voice, encryption).
 
-### Prerequisites
-- Godot Relay is still in beta, you may encounter some issues.
-- Relay servers are a bulletproof way to connect behind NAT, but latency will always be higher than direct connection, and likely higher than a dedicated server.
-- Godot Relay is built for session-based games (games like Lethal Company, Phasmophobia, etc.)
+## Pulling upstream changes
 
-### Installation
-1. Download the latest release of Godot Relay under the repository releases
-2. Download the platform archive for your operating system
-3. Decompress the downloaded file and drag the `godot_relay` folder into `res://addons` in Godot
-4. Make sure the Godot Relay plugin is enabled in project settings
-
-*In the future, I hope to get Godot Relay on the Godot Asset Library!*
-
-## Using Godot Relay
-Godot Relay's API is very easy to use. Because Godot Relay integrates with Godot's high-level multiplayer API, converting your `ENetMultiplayerPeer` setup is super simple. All of your game logic
-will work identically with Godot Relay, and the only thing that needs changed is making connections. Here's a basic run-down of how it works.
-
-### Connecting to Relay Server
-Before hosting or joining a room, you must first connect and authenticate with a relay server. You can do this in a `_ready` function in a script where you handle multiplayer setup.
-Here's an example:
-```python
-# multiplayer_example.gd
-
-var peer: GodotRelayPeer
-
-func _ready() -> void:
-	peer = GodotRelayPeer.new()
-	peer.connect_to_relay("45.33.64.148:8080", "my_random_app_id")
-	multiplayer.multiplayer_peer = peer
-	
-	print("Authenticating")
-	await peer.authenticated
-	print("Authenticated!")
+```bash
+git subtree pull --prefix=relay-server https://github.com/NodeTunnel/relay-server main
+git subtree pull --prefix=godot-plugin https://github.com/NodeTunnel/godot-plugin main
 ```
-*Note: You can use whatever app ID you want, but make sure it's somewhat unique. Conflicting app IDs will result in issues. This is obviously an issue and will be fixed soon.*
 
-### Hosting a Room
-After authenticating with the relay server, you may then host a room. Doing so is easy:
-```python
-# multiplayer_example.gd
+## Fork changes on top of upstream
 
-var peer: GodotRelayPeer
+- `relay-server`: `RUST_LOG` env filter, 15s session idle timeout (tolerates lost keepalives).
+- Root CI: `.github/workflows/relay-server.yml` (check, test, Docker image to GHCR)
+  and `.github/workflows/plugin-build.yml` (plugin binaries). The workflows inside
+  the subtrees are upstream's and are not run by GitHub.
+- `apps/control-plane`: see its README. Point the relay's
+  `REMOTE_WHITELIST_ENDPOINT` / `REMOTE_WHITELIST_TOKEN` at it.
 
-func host_room() -> void:
-	peer.host_room(true, "My Room", 4)
-	
-	print("Hosting room...")
-	var room_id = await peer.room_connected
-	print("Connected to room: ", room_id)
+## Running the relay
+
+```bash
+cd relay-server
+cp .env.example .env
+cargo run --release
 ```
-After creating a room, the `room_connected` signal will eventually emit after the relay server has processed the request. It returns a room ID, which can be shared to allow other players to join.
 
-### Joining a Room
-After authenticating with the relay server, you may then join a room after receiving a room ID.
-```python
-# multiplayer_example.gd
-
-var peer: GodotRelayPeer
-# Get this from a LineEdit or something
-var room_id: String
-
-func join_room() -> void:
-	peer.join_room(room_id)
-
-  print("Joining room...")
-  var connected_room_id = await peer.room_connected
-  print("Connected to room: ", connected_room_id)
-```
-Notice that `GodotRelayPeer.room_connected` runs on both hosting and joining clients.
-
-### Handling Errors
-Whenever the relay server encounters an error with a function the client called, it will emit the `error` signal. **It is highly recommended that you implement some sort of error handling.**
-Here's a basic example that prints out any errors:
-```python
-# multiplayer_example.gd
-
-var peer: GodotRelayPeer
-
-func _ready() -> void:
-	peer = GodotRelayPeer.new()
-	
-	peer.error.connect(
-		func(error_msg):
-			push_error("Godot Relay Error: ", error_msg)
-	)
-	
-	peer.connect_to_relay("45.33.64.148:8080", "test_123213213")
-  ...
-```
-Notice that the error signal is connected before calling any other functions. `connect_to_relay` can result in an error.
-
-### What Next?
-After joining or hosting a room, everything remains the same as `ENetMultiplayerPeer`. Use `multiplayer.peer_connected` signals, `MultiplayerSynchronizers`, Spawners, etc.!
+Or with Docker: `relay-server/docker-compose.yml`.
