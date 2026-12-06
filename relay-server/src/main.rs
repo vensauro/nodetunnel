@@ -8,7 +8,7 @@ use std::error::Error;
 use std::net::{SocketAddr, ToSocketAddrs};
 use tokio::signal;
 use tracing::{error, info};
-use tracing_subscriber::FmtSubscriber;
+use tracing_subscriber::EnvFilter;
 use crate::limits::TrafficLimits;
 use crate::relay::server::RelayServer;
 use crate::udp::paper_interface::PaperInterface;
@@ -42,14 +42,16 @@ async fn shutdown_signal() -> std::io::Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let subscriber = FmtSubscriber::builder()
-        .with_max_level(tracing::Level::INFO)
-        .finish();
-
-    tracing::subscriber::set_global_default(subscriber)
-        .expect("setting default subscriber failed");
-
+    // Load .env first so RUST_LOG can be set there.
     dotenvy::dotenv().ok();
+
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info"));
+
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .init();
+
     let config = config::loader::load_config("config.toml")?;
     let addr: SocketAddr = config.udp_bind_address
         .to_socket_addrs()?

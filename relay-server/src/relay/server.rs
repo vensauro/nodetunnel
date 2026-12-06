@@ -26,6 +26,9 @@ pub struct RelayServer {
 const WHITELIST_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+/// Sessions idle for longer than this are considered dead and removed.
+/// Clients send a keepalive every 5s, so this tolerates two lost keepalives.
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Serialize)]
 struct Heartbeat<'a> {
@@ -72,7 +75,7 @@ impl RelayServer {
 
                 _ = cleanup.tick() => {
                     // TODO: remove magic numbers
-                    for (client_id, reason) in self.udp.connection_manager.expired_sessions(Duration::from_secs(8)) {
+                    for (client_id, reason) in self.udp.connection_manager.expired_sessions(SESSION_IDLE_TIMEOUT) {
                         DisconnectHandler::new(
                             &mut self.udp,
                             &mut self.clients,
