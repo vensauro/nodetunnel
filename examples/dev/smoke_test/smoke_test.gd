@@ -1,0 +1,125 @@
+extends SceneTree
+## Headless end-to-end test through a real relay. Run two processes:
+##   godot --headless --path examples/dev --script res://smoke_test/smoke_test.gd -- host <relay> <code_file>
+##   godot --headless --path examples/dev --script res://smoke_test/smoke_test.gd -- client <relay> <code_file>
+## Host: auth, host room, wait for client, RPC ping, wait for pong, kick client.
+## Client: auth, list rooms (must contain the host's code), join, answer ping, expect kick.
+## Exit code 0 = pass.
+
+const APP_ID := "smoke_test"
+const TIMEOUT_SEC := 30.0
+
+var role: String
+var relay: String
+var code_file: String
+var peer: NodeTunnelPeer
+var probe: Node
+
+
+func _initialize() -> void:
+	var args := OS.get_cmdline_user_args()
+	if args.size() < 3:
+		_fail("usage: -- host|client <relay host:port> <code file>")
+		return
+	role = args[0]
+	relay = args[1]
+	code_file = args[2]
+
+	probe = preload("res://smoke_test/probe.gd").new()
+	probe.name = "Probe"
+	probe.test = self
+	root.add_child(probe)
+
+	create_timer(TIMEOUT_SEC).timeout.connect(func(): _fail("timed out"))
+	_run.call_deferred()
+
+
+func _run() -> void:
+	peer = NodeTunnelPeer.new()
+	peer.error.connect(_on_relay_error)
+	if peer.connect_to_relay(relay, APP_ID) != OK:
+		_fail("connect_to_relay failed")
+		return
+	root.multiplayer.multiplayer_peer = peer
+	await peer.authenticated
+	_log("authenticated")
+
+	if role == "host":
+		await _run_host()
+	else:
+		await _run_client()
+
+
+func _run_host() -> void:
+	peer.host_room(true, "smoke room")
+	await peer.room_connected
+	_log("hosting room %s (unique id %d)" % [peer.room_id, root.multiplayer.get_unique_id()])
+	var f := FileAccess.open(code_file, FileAccess.WRITE)
+	f.store_string(peer.room_id)
+	f.close()
+
+	var client_id: int = await root.multiplayer.peer_connected
+	_log("peer %d connected, sending ping" % client_id)
+	probe.ping.rpc_id(client_id, "hello from host")
+
+	await probe.pong_received
+	_log("pong received, kicking peer %d" % client_id)
+	peer.disconnect_peer(client_id)
+	await create_timer(1.0).timeout
+	_pass()
+
+
+func _run_client() -> void:
+	var code := ""
+	while code.is_empty():
+		if FileAccess.file_exists(code_file):
+			code = FileAccess.get_file_as_string(code_file).strip_edges()
+		if code.is_empty():
+			await create_timer(0.2).timeout
+	_log("room code from host: %s" % code)
+
+	peer.get_rooms()
+	var rooms: Array = await peer.rooms_received
+	var ids := rooms.map(func(r): return r["id"])
+	_log("public rooms: %s" % [ids])
+	if not ids.has(code):
+		_fail("room list does not contain %s" % code)
+		return
+
+	peer.forced_disconnect.connect(func():
+		if probe.got_ping:
+			_log("kicked by host as expected")
+			_pass()
+		else:
+			_fail("kicked before ping"))
+
+	peer.join_room(code, "smoke client")
+	await peer.room_connected
+	_log("joined room as %d" % root.multiplayer.get_unique_id())
+
+
+func _on_relay_error(msg: String) -> void:
+	# A kick arrives as error("Kicked by host") followed by forced_disconnect.
+	if role == "client" and probe.got_ping and msg.contains("Kicked"):
+		_log("relay says: %s" % msg)
+		return
+	_fail("relay error: %s" % msg)
+
+
+func on_ping(from: int, text: String) -> void:
+	_log("ping from %d: %s" % [from, text])
+	probe.pong.rpc_id(1, "hello from client")
+
+
+func _log(msg: String) -> void:
+	print("[%s] %s" % [role, msg])
+
+
+func _pass() -> void:
+	_log("PASS")
+	quit(0)
+
+
+func _fail(msg: String) -> void:
+	printerr("[%s] FAIL: %s" % [role, msg])
+	quit(1)

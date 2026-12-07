@@ -1,12 +1,22 @@
-# Each subtree (relay-server/, godot-plugin/) keeps its own upstream .gitignore.
+# Rust
+/target
 
-# IDE
-.idea/
+# Godot
+.godot/
+/android/
 
-# Rust build artifacts
-**/target
+# Built plugin binaries
+addons/nodetunnel/bin/*.so
+addons/nodetunnel/bin/*.dll
+addons/nodetunnel/bin/*.dylib
 
-# MacOS
-**/.DS_Store
+# The dev project gets a copy of the addon from scripts/build.*
+examples/dev/addons/
 
+# Relay server local config
+crates/relay-server/config.toml
 .env
+
+# IDE / OS
+.idea/
+**/.DS_Store

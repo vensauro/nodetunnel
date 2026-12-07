@@ -1,48 +1,92 @@
 # Godot Relay (NodeTunnel fork)
 
-Monorepo for a self-hosted fork of [NodeTunnel](https://github.com/NodeTunnel):
-relay server, Godot plugin and a control plane.
+Self-hosted relay for Godot's high-level multiplayer API: a Rust UDP relay
+server, a Rust GDExtension plugin, and a control plane. Hard fork of
+[NodeTunnel](https://github.com/NodeTunnel).
 
-| Path | What | Origin |
-|---|---|---|
-| `relay-server/` | Rust UDP relay server (rooms, join codes, limits) | subtree of `NodeTunnel/relay-server` |
-| `godot-plugin/` | Rust GDExtension `NodeTunnelPeer` + Godot addon | subtree of `NodeTunnel/godot-plugin` |
-| `apps/control-plane/` | Dashboard: accounts, app IDs, relay app validation | this fork |
+## Layout
 
-This is a hard fork: it no longer tracks upstream. The subtree imports keep
-upstream's history (for `git log` / `git blame`), but upstream changes are
-ported by hand, one commit at a time. Upstream names (`NodeTunnel`,
-`NodeTunnelPeer`) are still in the code until the rename to Godot Relay /
-gdrelay.
+```
+Cargo.toml                 Cargo workspace (one lockfile, one target/)
+crates/
+  protocol/                nodetunnel-protocol: packets + serialization, shared by server and plugin
+  relay-server/            relay-server binary, Dockerfile, docker-compose, .env.example
+  godot-plugin/            nodetunnel cdylib: NodeTunnelPeer GDExtension
+addons/nodetunnel/         the Godot addon shipped to games (.gdextension, plugin.cfg, bin/)
+examples/dev/              Godot project for developing the addon
+apps/control-plane/        dashboard: accounts, app IDs, relay app validation (Node)
+scripts/                   build.sh / build.bat: build the plugin and install it
+docs/                      plugin usage docs
+.github/workflows/         relay-server.yml, plugin-build.yml
+```
+
+Upstream names (`NodeTunnel`, `NodeTunnelPeer`, `addons/nodetunnel`) are still
+in the code until the rename to Godot Relay / gdrelay.
+
+## Development
+
+```bash
+cargo test -p relay-server -p nodetunnel-protocol
+```
+
+Build the plugin and copy it into `addons/` and `examples/dev/`:
+
+```bash
+scripts/build.sh
+```
+
+Then open `examples/dev/project.godot` in Godot. On Windows use
+`scripts\build.bat`.
+
+Run a relay locally:
+
+```bash
+cp crates/relay-server/.env.example crates/relay-server/.env
+cd crates/relay-server && cargo run
+```
+
+End-to-end smoke test: two headless Godot processes (host and client) talk
+through a real relay. The relay must allow app ID `smoke_test` and the
+plugin's protocol version:
+
+```bash
+UDP_BIND_ADDRESS=0.0.0.0:18080 WHITELIST=smoke_test ALLOWED_VERSIONS=1.2.0_beta cargo run -p relay-server
+```
+
+```bash
+godot --headless --path examples/dev --import
+godot --headless --path examples/dev --script res://smoke_test/smoke_test.gd -- host 127.0.0.1:18080 /tmp/code.txt &
+godot --headless --path examples/dev --script res://smoke_test/smoke_test.gd -- client 127.0.0.1:18080 /tmp/code.txt
+```
+
+Both exit 0 on success. The test covers auth, hosting, the room list, joining,
+an RPC round trip and a kick. From Windows against a relay running in WSL2,
+use the WSL IP (`hostname -I`) instead of `127.0.0.1`.
+
+Plugin API: [docs/godot-plugin.md](docs/godot-plugin.md).
+Self-hosting the relay: [crates/relay-server/README.md](crates/relay-server/README.md).
 
 ## Porting an upstream fix
 
-Fetch the upstream repo, then cherry-pick the commit into its subfolder:
+The fork no longer tracks upstream. Upstream history is kept (imported with
+`git subtree`), so `git log` and `git blame` reach back to the original
+commits. Upstream fixes are ported one commit at a time. Upstream's files
+live at different paths here, so apply each change by hand at the
+matching path:
+
+| Upstream repo and path | Here |
+|---|---|
+| `relay-server`: `src/protocol/*`, `godot-plugin`: `src/src/protocol/*` | `crates/protocol/src/*` |
+| `relay-server`: `src/*` | `crates/relay-server/src/*` |
+| `godot-plugin`: `src/src/*` | `crates/godot-plugin/src/*` |
+| `godot-plugin`: `addons/*` | `addons/*` |
 
 ```bash
 git fetch https://github.com/NodeTunnel/relay-server main
-git log --oneline HEAD..FETCH_HEAD          # pick what you want
-git cherry-pick -X subtree=relay-server <sha>
+git log --oneline HEAD..FETCH_HEAD
+git show <sha>          # then apply the change by hand at the paths above
 ```
 
-Use `godot-plugin` as the URL suffix and `-X subtree=godot-plugin` for
-plugin commits.
+## License
 
-## Fork changes on top of upstream
-
-- `relay-server`: `RUST_LOG` env filter, 15s session idle timeout (tolerates lost keepalives).
-- Root CI: `.github/workflows/relay-server.yml` (check, test, Docker image to GHCR)
-  and `.github/workflows/plugin-build.yml` (plugin binaries). The workflows inside
-  the subtrees are upstream's and are not run by GitHub.
-- `apps/control-plane`: see its README. Point the relay's
-  `REMOTE_WHITELIST_ENDPOINT` / `REMOTE_WHITELIST_TOKEN` at it.
-
-## Running the relay
-
-```bash
-cd relay-server
-cp .env.example .env
-cargo run --release
-```
-
-Or with Docker: `relay-server/docker-compose.yml`.
+MIT, see [LICENSE](LICENSE). Original work © 2026 NodeTunnel.

@@ -4,9 +4,9 @@ on:
   push:
     branches: [ main, dev ]
     tags: [ 'v*.*.*' ]
-    paths: [ 'relay-server/**', '.github/workflows/relay-server.yml' ]
+    paths: [ 'crates/relay-server/**', 'crates/protocol/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/relay-server.yml' ]
   pull_request:
-    paths: [ 'relay-server/**', '.github/workflows/relay-server.yml' ]
+    paths: [ 'crates/relay-server/**', 'crates/protocol/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/relay-server.yml' ]
   workflow_dispatch:
 
 env:
@@ -17,16 +17,13 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: relay-server
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Check
-        run: cargo check --locked
+        run: cargo check --locked -p relay-server -p nodetunnel-protocol
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked -p relay-server -p nodetunnel-protocol
 
   docker:
     needs: check
@@ -64,7 +61,8 @@ jobs:
       - name: Build and push Docker image
         uses: docker/build-push-action@v6
         with:
-          context: relay-server
+          context: .
+          file: crates/relay-server/Dockerfile
           push: ${{ github.event_name != 'pull_request' }}
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
