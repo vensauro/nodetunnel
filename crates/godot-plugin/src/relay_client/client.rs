@@ -125,6 +125,18 @@ impl RelayClient {
         Ok(())
     }
 
+    pub fn req_auth_ticket(&mut self, ticket: Vec<u8>) -> Result<(), RelayClientError> {
+        self.send_packet(
+            Packet::AuthenticateTicket {
+                version: version::PROTOCOL_VERSION.to_string(),
+                ticket,
+            },
+            Channel::Reliable
+        )?;
+
+        Ok(())
+    }
+
     pub fn req_create_room(&mut self, is_public: bool, metadata: String) -> Result<(), RelayClientError> {
         self.send_packet(
             Packet::CreateRoom {

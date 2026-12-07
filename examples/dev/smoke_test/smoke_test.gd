@@ -2,7 +2,8 @@ extends SceneTree
 ## Headless end-to-end test through a real relay. Run two processes:
 ##   godot --headless --path examples/dev --script res://smoke_test/smoke_test.gd -- host <relay> <code_file>
 ##   godot --headless --path examples/dev --script res://smoke_test/smoke_test.gd -- client <relay> <code_file>
-## An optional 4th argument sets the app ID (default "smoke_test").
+## An optional 4th argument sets the app ID (default "smoke_test"), or is
+## ticket=<v4.public…> to authenticate with a signed ticket instead.
 ## Host: auth, host room, wait for client, RPC ping, wait for pong, kick client.
 ## Client: auth, list rooms (must contain the host's code), join, answer ping, expect kick.
 ## Exit code 0 = pass.
@@ -14,6 +15,7 @@ var role: String
 var relay: String
 var code_file: String
 var app_id := DEFAULT_APP_ID
+var ticket := ""
 var peer: NodeTunnelPeer
 var probe: Node
 
@@ -27,7 +29,10 @@ func _initialize() -> void:
 	relay = args[1]
 	code_file = args[2]
 	if args.size() > 3:
-		app_id = args[3]
+		if args[3].begins_with("ticket="):
+			ticket = args[3].trim_prefix("ticket=")
+		else:
+			app_id = args[3]
 
 	probe = preload("res://smoke_test/probe.gd").new()
 	probe.name = "Probe"
@@ -41,8 +46,9 @@ func _initialize() -> void:
 func _run() -> void:
 	peer = NodeTunnelPeer.new()
 	peer.error.connect(_on_relay_error)
-	if peer.connect_to_relay(relay, app_id) != OK:
-		_fail("connect_to_relay failed")
+	var err: Error = peer.connect_with_ticket(relay, ticket) if ticket else peer.connect_to_relay(relay, app_id)
+	if err != OK:
+		_fail("connect failed: %s" % error_string(err))
 		return
 	root.multiplayer.multiplayer_peer = peer
 	await peer.authenticated

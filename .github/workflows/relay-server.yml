@@ -4,9 +4,9 @@ on:
   push:
     branches: [ main, dev ]
     tags: [ 'v*.*.*' ]
-    paths: [ 'crates/relay-server/**', 'crates/protocol/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/relay-server.yml' ]
+    paths: [ 'crates/relay-server/**', 'crates/protocol/**', 'crates/ticket/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/relay-server.yml' ]
   pull_request:
-    paths: [ 'crates/relay-server/**', 'crates/protocol/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/relay-server.yml' ]
+    paths: [ 'crates/relay-server/**', 'crates/protocol/**', 'crates/ticket/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/relay-server.yml' ]
   workflow_dispatch:
 
 env:
@@ -21,9 +21,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Check
-        run: cargo check --locked -p relay-server -p nodetunnel-protocol
+        run: cargo check --locked -p relay-server -p nodetunnel-protocol -p nodetunnel-ticket
       - name: Test
-        run: cargo test --locked -p relay-server -p nodetunnel-protocol
+        run: cargo test --locked -p relay-server -p nodetunnel-protocol -p nodetunnel-ticket
 
   docker:
     needs: check

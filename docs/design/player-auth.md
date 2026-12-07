@@ -20,7 +20,7 @@ whether shut down, unpaid or unreachable.
 
    | `AUTH_MODES` | Who can connect | Meant for |
    |---|---|---|
-   | `open` | Anyone. Rooms can have a password. | LAN, the embedded "host on my PC" relay, friends' self-hosted relays |
+   | `open` | Anyone with a well-formed app ID. Hosts vet joiners with `join_validation`. | LAN, the embedded "host on my PC" relay, friends' self-hosted relays |
    | `app_id` | Clients sending a whitelisted app ID (today's behavior) | Simple self-hosting, older clients |
    | `ticket` | Clients with a ticket signed by a trusted issuer | Public relays |
 
@@ -34,7 +34,7 @@ whether shut down, unpaid or unreachable.
    running game.
 
 3. **Anyone can be an issuer.** The lobby is open source, and an issuer is
-   just a keypair (`relay-server keygen`). A community can run its own
+   just a keypair (`nodetunnel-ticket keygen`). A community can run its own
    lobby and its own relays that trust it, without asking us.
 
 4. **No phone-home.** Neither the relay nor the plugin contacts anything the
@@ -239,9 +239,11 @@ The lobby is a separate class. `NodeTunnelPeer` keeps working without it.
 
 ## Milestones
 
-1. **Relay auth modes + ticket checking.** `AUTH_MODES`, `TICKET_ISSUERS`,
-   `AUTHENTICATE_TICKET`, `jti` replay cache, `relay-server keygen`, room
-   passwords for `open`. Testable with tickets signed by a CLI.
+1. **Relay auth modes + ticket checking** (done). `AUTH_MODES`,
+   `TICKET_ISSUERS`, `AUTHENTICATE_TICKET`, `jti` replay cache, room grants
+   (`room` claim), and the `nodetunnel-ticket` crate with a `keygen`/`sign`
+   CLI. Plugin: `connect_with_ticket`. Tested end to end with tickets signed
+   by the CLI.
 2. **Lobby service with the `device` provider.** The control plane grows a
    player API: device register/login, create/join room → ticket, relay
    list from heartbeats.
@@ -254,13 +256,23 @@ The lobby is a separate class. `NodeTunnelPeer` keeps working without it.
    design's encryption milestone).
 8. Epic, Play Integrity, App Attest, consoles as games need them.
 
-## Open questions
+## Decisions (Dec 2026)
 
-- Is room listing a lobby concern only (HTTP), or does the relay keep
-  `REQ_ROOMS` for `open`/`app_id` mode? (Leaning: keep it for lobby-less
-  modes.)
-- Should the lobby be a separate service or grow inside
-  `apps/control-plane`? (Leaning: same codebase, separate route prefix
-  `/v1/…` for players, so self-hosters deploy one thing.)
-- Ticket transport size: PASETO tokens are ~250–400 bytes, which fits in one
-  UDP packet. Confirm against paperudp's packet size limit.
+- **The relay keeps its UDP room list** (`REQ_ROOMS`) for lobby-less
+  `open`/`app_id` relays. With a lobby, the room browser is served over
+  HTTP by the lobby.
+- **The lobby is its own service, written in Rust** (`crates/lobby`), not
+  part of `apps/control-plane`. Player traffic scales separately from the
+  developer dashboard, a busy lobby can't slow the dashboard down, and it
+  shares the `ticket` crate with the relay. The control plane stays the
+  place where developers manage apps, policies and bans, and the lobby reads
+  that data. Self-hosters run one more container; the compose file ships
+  both.
+- **Tickets travel as a bytes field capped at 1024 bytes**, not a protocol
+  string (strings are capped at 256 bytes). A typical ticket is ~350 bytes,
+  and the whole `AUTHENTICATE_TICKET` packet stays under 1200 bytes, so it is
+  never fragmented.
+- Room passwords (milestone 1 in the first draft) are left out of milestone
+  1. Hosts can already reject joins with `join_validation`, checking
+  whatever the joiner sent as metadata. A relay-enforced password comes
+  later if needed.

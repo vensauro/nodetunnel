@@ -8,7 +8,7 @@ use godot::classes::multiplayer_peer::{ConnectionStatus, TransferMode};
 use godot::global::{godot_error, godot_warn, Error};
 use godot::meta::ToGodot;
 use godot::obj::{Base, WithUserSignals};
-use nodetunnel_protocol::serialize::MAX_STRING_LEN;
+use nodetunnel_protocol::serialize::{MAX_STRING_LEN, MAX_TICKET_LEN};
 use crate::relay_client::client::RelayClient;
 use crate::relay_client::events::RelayEvent;
 use crate::transport::client::ClientTransport;
@@ -32,6 +32,12 @@ struct GamePacket {
 /// peer.room_connected.connect(func(): multiplayer.multiplayer_peer = peer)
 /// peer.connect_to_relay("relay.example.com:8080", "my-app-id")
 /// ```
+/// What the client proves to the relay when it connects.
+enum Credential {
+    AppId(String),
+    Ticket(Vec<u8>),
+}
+
 #[derive(GodotClass)]
 #[class(tool, base=MultiplayerPeerExtension)]
 struct NodeTunnelPeer {
@@ -48,7 +54,7 @@ struct NodeTunnelPeer {
     #[var]
     join_validation: Callable,
 
-    app_id: String,
+    credential: Credential,
     unique_id: i32,
     connection_status: ConnectionStatus,
     target_peer: i32,
@@ -94,7 +100,26 @@ impl NodeTunnelPeer {
             return Error::from(Error::ERR_INVALID_PARAMETER);
         }
 
-        self.app_id = app_id;
+        self.connect(&relay_address, Credential::AppId(app_id))
+    }
+
+    /// Connects to a relay that requires tickets, using a [param ticket] from
+    /// your lobby (a [code]v4.public.…[/code] string). A ticket names the relay
+    /// it is for and works once, so get a fresh one for each connection.
+    /// See [signal NodeTunnelPeer.authenticated].
+    #[func]
+    fn connect_with_ticket(&mut self, relay_address: String, ticket: String) -> Error {
+        let ticket = ticket.trim().as_bytes().to_vec();
+        if ticket.is_empty() || ticket.len() > MAX_TICKET_LEN {
+            godot_error!("[NodeTunnel] ticket is {} bytes; it must be 1 to {}", ticket.len(), MAX_TICKET_LEN);
+            return Error::from(Error::ERR_INVALID_PARAMETER);
+        }
+
+        self.connect(&relay_address, Credential::Ticket(ticket))
+    }
+
+    fn connect(&mut self, relay_address: &str, credential: Credential) -> Error {
+        self.credential = credential;
 
         let socket_addr = match relay_address.to_socket_addrs() {
             Ok(mut addrs) => match addrs.next() {
@@ -220,7 +245,11 @@ impl NodeTunnelPeer {
     fn handle_relay_event(&mut self, event: RelayEvent) {
         match event {
             RelayEvent::ConnectedToServer => {
-                match self.relay_client.req_auth(self.app_id.clone()) {
+                let sent = match &self.credential {
+                    Credential::AppId(app_id) => self.relay_client.req_auth(app_id.clone()),
+                    Credential::Ticket(ticket) => self.relay_client.req_auth_ticket(ticket.clone()),
+                };
+                match sent {
                     Err(e) => {
                         godot_error!("[NodeTunnel] Failed to authenticate: {}", e);
                         self.signals().error().emit(e.to_string());
@@ -313,7 +342,7 @@ impl NodeTunnelPeer {
 impl IMultiplayerPeerExtension for NodeTunnelPeer {
     fn init(base: Base<Self::Base>) -> Self {
         Self {
-            app_id: "".to_string(),
+            credential: Credential::AppId(String::new()),
             room_id: "".to_godot(),
             join_validation: Callable::invalid(),
             unique_id: 0,
