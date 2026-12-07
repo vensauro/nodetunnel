@@ -41,7 +41,11 @@ impl RelayClient {
 
         self.last_update += delta;
         if self.last_update >= Duration::from_secs(5) {
-            transport.send_keepalive().expect("failed to send keepalive to relay");
+            // A lost keepalive is harmless (the relay tolerates two), so log and
+            // keep receiving instead of failing the whole update.
+            if let Err(e) = transport.send_keepalive() {
+                godot::global::godot_warn!("[NodeTunnel] Failed to send keepalive: {}", e);
+            }
             self.last_update = Duration::ZERO;
         }
 
@@ -202,7 +206,7 @@ impl RelayClient {
         transport.send(
             packet_type.to_bytes(),
             channel,
-        ).expect("failed to send packet to relay");
+        )?;
 
         Ok(())
     }

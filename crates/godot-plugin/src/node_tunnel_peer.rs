@@ -265,11 +265,13 @@ impl NodeTunnelPeer {
                         allowed = self.join_validation.call(&[metadata.to_variant()]).booleanize()
                     }
 
-                    self.relay_client.send_join_response(
+                    if let Err(e) = self.relay_client.send_join_response(
                         self.room_id.to_string(),
                         client_id,
                         allowed
-                    ).expect("todo");
+                    ) {
+                        godot_error!("[NodeTunnel] Failed to answer join request: {}", e);
+                    }
                 }
             }
             RelayEvent::PeerJoinedRoom { peer_id } => {
