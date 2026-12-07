@@ -9,16 +9,24 @@ relay server, Godot plugin and a control plane.
 | `godot-plugin/` | Rust GDExtension `NodeTunnelPeer` + Godot addon | subtree of `NodeTunnel/godot-plugin` |
 | `apps/control-plane/` | Dashboard: accounts, app IDs, relay app validation | this fork |
 
-Upstream names (`NodeTunnel`, `NodeTunnelPeer`) are kept on purpose for now,
-so upstream fixes can still be pulled in with few conflicts. The rename to
-Godot Relay / gdrelay happens once the fork diverges (voice, encryption).
+This is a hard fork: it no longer tracks upstream. The subtree imports keep
+upstream's history (for `git log` / `git blame`), but upstream changes are
+ported by hand, one commit at a time. Upstream names (`NodeTunnel`,
+`NodeTunnelPeer`) are still in the code until the rename to Godot Relay /
+gdrelay.
 
-## Pulling upstream changes
+## Porting an upstream fix
+
+Fetch the upstream repo, then cherry-pick the commit into its subfolder:
 
 ```bash
-git subtree pull --prefix=relay-server https://github.com/NodeTunnel/relay-server main
-git subtree pull --prefix=godot-plugin https://github.com/NodeTunnel/godot-plugin main
+git fetch https://github.com/NodeTunnel/relay-server main
+git log --oneline HEAD..FETCH_HEAD          # pick what you want
+git cherry-pick -X subtree=relay-server <sha>
 ```
+
+Use `godot-plugin` as the URL suffix and `-X subtree=godot-plugin` for
+plugin commits.
 
 ## Fork changes on top of upstream
 
