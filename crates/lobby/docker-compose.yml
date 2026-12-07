@@ -1,0 +1,41 @@
+# A lobby and one relay that trusts it. Fill in the .env next to this file:
+#   ISSUER_SECRET_KEY / ISSUER_PUBLIC_KEY  from `nodetunnel-ticket keygen`
+#   RELAY_TOKEN                            any long random string
+#   PUBLIC_HOST                            the host players reach the relay at
+#   APPS                                   your app IDs
+services:
+  lobby:
+    image: ghcr.io/vensauro/nodetunnel-lobby:latest
+    build:
+      context: ../..
+      dockerfile: crates/lobby/Dockerfile
+    ports:
+      - "8090:8090"
+    volumes:
+      - lobby-data:/data
+    environment:
+      - ISSUER_NAME=lobby
+      - ISSUER_SECRET_KEY=${ISSUER_SECRET_KEY}
+      - APPS=${APPS}
+      - RELAY_TOKEN=${RELAY_TOKEN}
+      - TRUST_PROXY=${TRUST_PROXY:-false}
+
+  relay:
+    image: ghcr.io/vensauro/nodetunnel-server:latest
+    build:
+      context: ../..
+      dockerfile: crates/relay-server/Dockerfile
+    ports:
+      - "8080:8080/udp"
+    environment:
+      - UDP_BIND_ADDRESS=0.0.0.0:8080
+      - ALLOWED_VERSIONS=${ALLOWED_VERSIONS:-1.2.0_beta}
+      - AUTH_MODES=ticket
+      - TICKET_ISSUERS=lobby:${ISSUER_PUBLIC_KEY}
+      - RELAY_ID=${RELAY_ID:-relay-1}
+      - PUBLIC_ADDRESS=${PUBLIC_HOST}:8080
+      - HEARTBEAT_ENDPOINT=http://lobby:8090/v1/relays/heartbeat
+      - HEARTBEAT_TOKEN=${RELAY_TOKEN}
+
+volumes:
+  lobby-data:

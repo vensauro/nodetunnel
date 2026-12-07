@@ -1,3 +1,4 @@
+mod device_key;
 mod node_tunnel_peer;
 mod relay_client;
 mod transport;

@@ -3,7 +3,9 @@ extends SceneTree
 ##   godot --headless --path examples/dev --script res://smoke_test/smoke_test.gd -- host <relay> <code_file>
 ##   godot --headless --path examples/dev --script res://smoke_test/smoke_test.gd -- client <relay> <code_file>
 ## An optional 4th argument sets the app ID (default "smoke_test"), or is
-## ticket=<v4.public…> to authenticate with a signed ticket instead.
+## ticket=<v4.public…> to authenticate with a signed ticket instead, or
+## lobby=<url> to log in to a lobby (app ID "smoke_test") and get tickets from it;
+## the relay argument is then ignored (pass "-"), the lobby picks the relay.
 ## Host: auth, host room, wait for client, RPC ping, wait for pong, kick client.
 ## Client: auth, list rooms (must contain the host's code), join, answer ping, expect kick.
 ## Exit code 0 = pass.
@@ -16,6 +18,8 @@ var relay: String
 var code_file: String
 var app_id := DEFAULT_APP_ID
 var ticket := ""
+var lobby_url := ""
+var code := ""
 var peer: NodeTunnelPeer
 var probe: Node
 
@@ -31,6 +35,8 @@ func _initialize() -> void:
 	if args.size() > 3:
 		if args[3].begins_with("ticket="):
 			ticket = args[3].trim_prefix("ticket=")
+		elif args[3].begins_with("lobby="):
+			lobby_url = args[3].trim_prefix("lobby=")
 		else:
 			app_id = args[3]
 
@@ -44,6 +50,11 @@ func _initialize() -> void:
 
 
 func _run() -> void:
+	if role == "client":
+		await _wait_for_code()
+	if lobby_url and not await _get_ticket_from_lobby():
+		return
+
 	peer = NodeTunnelPeer.new()
 	peer.error.connect(_on_relay_error)
 	var err: Error = peer.connect_with_ticket(relay, ticket) if ticket else peer.connect_to_relay(relay, app_id)
@@ -79,8 +90,7 @@ func _run_host() -> void:
 	_pass()
 
 
-func _run_client() -> void:
-	var code := ""
+func _wait_for_code() -> void:
 	while code.is_empty():
 		if FileAccess.file_exists(code_file):
 			code = FileAccess.get_file_as_string(code_file).strip_edges()
@@ -88,6 +98,41 @@ func _run_client() -> void:
 			await create_timer(0.2).timeout
 	_log("room code from host: %s" % code)
 
+
+# Logs in to the lobby and sets `relay` and `ticket` for hosting or joining.
+func _get_ticket_from_lobby() -> bool:
+	var lobby := NodeTunnelLobby.new(lobby_url, app_id, "user://nodetunnel/smoke_%s.key" % role)
+	lobby.error.connect(func(msg): _fail("lobby error: %s" % msg))
+	if not await lobby.login_device():
+		return false
+	_log("logged in to lobby as %s" % lobby.player_id)
+
+	var room: Dictionary
+	if role == "host":
+		room = await lobby.create_room()
+	else:
+		# The relay tells the lobby about new rooms within about a second.
+		var listed := false
+		for i in 20:
+			var codes := (await lobby.list_rooms()).map(func(r): return r["code"])
+			if codes.has(code):
+				listed = true
+				break
+			await create_timer(0.5).timeout
+		if not listed:
+			_fail("lobby room list does not contain %s" % code)
+			return false
+		_log("lobby lists room %s" % code)
+		room = await lobby.join_room(code)
+	if room.is_empty():
+		return false
+	relay = room["relay_address"]
+	ticket = room["ticket"]
+	_log("lobby sent us to relay %s at %s" % [room["relay_id"], relay])
+	return true
+
+
+func _run_client() -> void:
 	peer.get_rooms()
 	var rooms: Array = await peer.rooms_received
 	var ids := rooms.map(func(r): return r["id"])

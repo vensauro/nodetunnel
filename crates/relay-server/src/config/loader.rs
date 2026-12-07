@@ -32,8 +32,18 @@ pub struct Config {
     pub relay_id: String,
 
     /// Endpoint the relay POSTs a liveness heartbeat to. Empty disables it.
+    /// With a lobby: `https://<lobby>/v1/relays/heartbeat`.
     #[serde(default = "defaults::empty_string")]
     pub heartbeat_endpoint: String,
+
+    /// Sent as `X-Relay-Token` with heartbeats. Empty uses `remote_whitelist_token`.
+    #[serde(default = "defaults::empty_string")]
+    pub heartbeat_token: String,
+
+    /// `host:port` players should connect to, reported in heartbeats so a
+    /// lobby can send players here. Empty if the lobby configures it.
+    #[serde(default = "defaults::empty_string")]
+    pub public_address: String,
 
     /// Sustained egress allowed to a single client.
     #[serde(default = "defaults::max_client_bytes_per_sec")]
@@ -157,6 +167,8 @@ mod tests {
             remote_whitelist_token: defaults::empty_string(),
             relay_id: defaults::empty_string(),
             heartbeat_endpoint: defaults::empty_string(),
+            heartbeat_token: defaults::empty_string(),
+            public_address: defaults::empty_string(),
             max_client_bytes_per_sec: defaults::max_client_bytes_per_sec(),
             max_global_bytes_per_sec: defaults::max_global_bytes_per_sec(),
             max_daily_bytes: defaults::max_daily_bytes(),
