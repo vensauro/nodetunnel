@@ -138,7 +138,9 @@ impl ClientTransport {
 
     fn do_resends(&mut self) {
         for packet in self.channel.collect_resends(Duration::from_millis(100)) {
-            self.try_send_packet(packet).unwrap();
+            // The reliable channel keeps the packet and retries it on the next
+            // round, so a failed send here only delays it.
+            let _ = self.try_send_packet(packet);
         }
     }
 

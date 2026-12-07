@@ -21,6 +21,6 @@ The default local URL is `http://localhost:5173`.
 - `/`: authenticated application dashboard.
 - `GET /api/apps`: list the current user's apps.
 - `POST /api/apps`: create an app for the current user.
-- `GET /internal/apps/:appId/validate`: relay-only validation using `X-Relay-Token`.
+- `GET /internal/apps/:appId`: relay-only validation using `X-Relay-Token`. Point the relay at it with `REMOTE_WHITELIST_ENDPOINT=https://<control-plane>/internal/apps` and `REMOTE_WHITELIST_TOKEN` set to `CONTROL_PLANE_RELAY_TOKEN`.
 
 The internal validation endpoint returns `200` for an active app, `404` for an unknown or revoked app, and `401` when the relay token is missing or invalid.

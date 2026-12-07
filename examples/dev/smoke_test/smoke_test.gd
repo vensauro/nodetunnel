@@ -2,16 +2,18 @@ extends SceneTree
 ## Headless end-to-end test through a real relay. Run two processes:
 ##   godot --headless --path examples/dev --script res://smoke_test/smoke_test.gd -- host <relay> <code_file>
 ##   godot --headless --path examples/dev --script res://smoke_test/smoke_test.gd -- client <relay> <code_file>
+## An optional 4th argument sets the app ID (default "smoke_test").
 ## Host: auth, host room, wait for client, RPC ping, wait for pong, kick client.
 ## Client: auth, list rooms (must contain the host's code), join, answer ping, expect kick.
 ## Exit code 0 = pass.
 
-const APP_ID := "smoke_test"
+const DEFAULT_APP_ID := "smoke_test"
 const TIMEOUT_SEC := 30.0
 
 var role: String
 var relay: String
 var code_file: String
+var app_id := DEFAULT_APP_ID
 var peer: NodeTunnelPeer
 var probe: Node
 
@@ -24,6 +26,8 @@ func _initialize() -> void:
 	role = args[0]
 	relay = args[1]
 	code_file = args[2]
+	if args.size() > 3:
+		app_id = args[3]
 
 	probe = preload("res://smoke_test/probe.gd").new()
 	probe.name = "Probe"
@@ -37,7 +41,7 @@ func _initialize() -> void:
 func _run() -> void:
 	peer = NodeTunnelPeer.new()
 	peer.error.connect(_on_relay_error)
-	if peer.connect_to_relay(relay, APP_ID) != OK:
+	if peer.connect_to_relay(relay, app_id) != OK:
 		_fail("connect_to_relay failed")
 		return
 	root.multiplayer.multiplayer_peer = peer

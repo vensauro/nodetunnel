@@ -3,7 +3,8 @@ use rand::{rng, Rng};
 use nodetunnel_protocol::packet::RoomInfo;
 
 const ID_CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ123456789";
-const ID_LENGTH: usize = 5;
+// 33^6 ≈ 1.3 billion codes. Guessing is also throttled, see join_limiter.
+const ID_LENGTH: usize = 6;
 
 #[derive(Default)]
 pub struct RoomIds {

@@ -9,6 +9,9 @@ pub enum RelayClientError {
     #[error("Failed to send packet: {0}")]
     SendPacketError(#[from] TransportError),
 
+    #[error("Socket error: {0}")]
+    Io(#[from] std::io::Error),
+
     #[error("Invalid packet type")]
     InvalidPacketType,
 
