@@ -64,6 +64,7 @@ an RPC round trip and a kick. From Windows against a relay running in WSL2,
 use the WSL IP (`hostname -I`) instead of `127.0.0.1`.
 
 Plugin API: [docs/godot-plugin.md](docs/godot-plugin.md).
+Planned player auth, tickets, limits and bans: [docs/design/player-auth.md](docs/design/player-auth.md).
 Self-hosting the relay: [crates/relay-server/README.md](crates/relay-server/README.md).
 
 ## Porting an upstream fix
