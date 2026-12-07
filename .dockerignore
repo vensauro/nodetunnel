@@ -1,10 +1,13 @@
 .git
-**/target
+target
 **/node_modules
 **/build
 apps/control-plane/data/
 **/.DS_Store
 **/.env
-godot-plugin/
+addons/
+examples/
+docs/
 **/*.uid
 .godot/
+temp_folder_not_commit/
