@@ -15,6 +15,8 @@ pub enum ClientState {
 #[derive(Default)]
 pub struct Client {
     pub state: ClientState,
+    /// Waiting for a remote app check. Further auth packets are ignored.
+    pub auth_pending: bool,
 }
 
 impl Client {

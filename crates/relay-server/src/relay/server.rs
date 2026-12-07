@@ -1,5 +1,6 @@
 use std::error::Error;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 use serde::Serialize;
 use tracing::{debug, info, warn};
 use crate::config::loader::Config;
@@ -10,6 +11,8 @@ use crate::relay::handlers::auth::AuthHandler;
 use crate::relay::handlers::disconnect::DisconnectHandler;
 use crate::relay::handlers::game_data::GameDataHandler;
 use crate::relay::handlers::room::RoomHandler;
+use crate::relay::join_limiter::JoinLimiter;
+use crate::relay::whitelist::{RemoteResult, Whitelist};
 use crate::udp::common::{TransferChannel, ServerEvent};
 use crate::udp::paper_interface::PaperInterface;
 
@@ -17,12 +20,16 @@ pub struct RelayServer {
     udp: PaperInterface,
     http_client: reqwest::Client,
 
+    whitelist: Whitelist,
+    whitelist_results: mpsc::UnboundedReceiver<RemoteResult>,
+    join_limiter: JoinLimiter,
+
     config: Config,
     apps: Apps,
     clients: Clients,
 }
 
-// The relay blocks on this check.
+// Remote app checks run off the relay loop; this bounds how long a client waits.
 const WHITELIST_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
@@ -40,12 +47,37 @@ struct Heartbeat<'a> {
 
 impl RelayServer {
     pub fn new(transport: PaperInterface, config: Config) -> Self {
+        let http_client = reqwest::Client::builder()
+            .timeout(WHITELIST_REQUEST_TIMEOUT)
+            .build()
+            .expect("failed to build the HTTP client");
+
+        let (results_tx, whitelist_results) = mpsc::unbounded_channel();
+        let whitelist = if config.remote_whitelist_endpoint.is_empty() || config.remote_whitelist_token.is_empty() {
+            Whitelist::local(config.whitelist.clone())
+        } else {
+            info!("checking app IDs against {}", config.remote_whitelist_endpoint);
+            Whitelist::remote(
+                config.whitelist.clone(),
+                config.remote_whitelist_endpoint.clone(),
+                config.remote_whitelist_token.clone(),
+                http_client.clone(),
+                results_tx,
+            )
+        };
+
+        if whitelist.is_empty() {
+            warn!("WHITELIST is empty and no remote whitelist is set: every app will be rejected. Set WHITELIST=* to allow all apps.");
+        } else if whitelist.allows_everything() {
+            warn!("WHITELIST=* allows every app ID to use this relay");
+        }
+
         Self {
             udp: transport,
-            http_client: reqwest::Client::builder()
-                .timeout(WHITELIST_REQUEST_TIMEOUT)
-                .build()
-                .expect("failed to build the HTTP client"),
+            http_client,
+            whitelist,
+            whitelist_results,
+            join_limiter: JoinLimiter::new(),
             config,
             apps: Apps::new(),
             clients: Clients::new(),
@@ -73,7 +105,18 @@ impl RelayServer {
                     }
                 }
 
+                Some(result) = self.whitelist_results.recv() => {
+                    AuthHandler::new(
+                        &mut self.udp,
+                        &mut self.whitelist,
+                        &mut self.clients,
+                        &mut self.apps,
+                        &self.config,
+                    ).complete_remote_check(&result).await;
+                }
+
                 _ = cleanup.tick() => {
+                    self.join_limiter.prune(Instant::now());
                     // TODO: remove magic numbers
                     for (client_id, reason) in self.udp.connection_manager.expired_sessions(SESSION_IDLE_TIMEOUT) {
                         DisconnectHandler::new(
@@ -173,7 +216,7 @@ impl RelayServer {
             Packet::Authenticate { app_id, version } => {
                 AuthHandler::new(
                     &mut self.udp,
-                    &self.http_client,
+                    &mut self.whitelist,
                     &mut self.clients,
                     &mut self.apps,
                     &self.config
@@ -197,8 +240,26 @@ impl RelayServer {
         match packet {
             Packet::CreateRoom { is_public, metadata } =>
                 rh.create_room(from_client_id, client_app_id, *is_public, metadata).await,
-            Packet::ReqJoin { room_id, metadata } =>
-                rh.recv_join_req(from_client_id, client_app_id, room_id, metadata).await,
+            Packet::ReqJoin { room_id, metadata } => {
+                let now = Instant::now();
+                let ip = self.udp.connection_manager.get_by_id(&from_client_id).map(|s| s.addr.ip());
+                let mut rh = RoomHandler::new(
+                    &mut self.udp,
+                    &mut self.apps,
+                    &mut self.clients,
+                );
+
+                if ip.is_some_and(|ip| self.join_limiter.is_blocked(ip, now)) {
+                    warn!("client {} hit the failed-join limit", from_client_id);
+                    rh.send_err(from_client_id, "Too many join attempts, wait a minute").await;
+                    return;
+                }
+
+                let found = rh.recv_join_req(from_client_id, client_app_id, room_id, metadata).await;
+                if let (false, Some(ip)) = (found, ip) {
+                    self.join_limiter.record_failure(ip, now);
+                }
+            }
             Packet::ReqRooms =>
                 rh.send_rooms(from_client_id, client_app_id).await,
             _ => {

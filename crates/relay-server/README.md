@@ -29,7 +29,7 @@ docker compose up -d --build
 ```bash
 cp .env.example .env
 ```
-Then edit the `.env` as required. Once you have an app ID you should add it to the `WHITELIST`. (this is also where you change the port).
+Then edit the `.env` as required. Once you have an app ID you should add it to the `WHITELIST` (this is also where you change the port). An empty `WHITELIST` rejects every app; `WHITELIST=*` allows any app ID.
 
 ---
 

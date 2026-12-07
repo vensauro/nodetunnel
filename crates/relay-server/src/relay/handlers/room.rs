@@ -123,16 +123,18 @@ impl<'a> RoomHandler<'a> {
         }
     }
 
-    pub(crate) async fn recv_join_req(&mut self, sender_id: u64, app_id: u64, room_id: &str, metadata: &str) {
+    /// Forwards a join request to the room's host.
+    /// Returns `false` when no room has that join code.
+    pub(crate) async fn recv_join_req(&mut self, sender_id: u64, app_id: u64, room_id: &str, metadata: &str) -> bool {
         let host_id = {
             let Some(app) = self.apps.get_mut(app_id) else {
                 warn!("attempted to handle join request for a missing app: {}", app_id);
-                return;
+                return true;
             };
 
             let Some(room) = app.rooms.get_by_jc(room_id) else {
                 self.send_err(sender_id, "Room not found").await;
-                return;
+                return false;
             };
 
             room.get_host()
@@ -146,6 +148,7 @@ impl<'a> RoomHandler<'a> {
             },
             TransferChannel::Reliable
         ).await;
+        true
     }
 
     pub(crate) async fn recv_join_res(&mut self, app_id: u64, target_id: u64, room_id: u64, allowed: &bool) {
@@ -199,7 +202,7 @@ impl<'a> RoomHandler<'a> {
         }
     }
 
-    async fn send_err(&mut self, target: u64, msg: &str) {
+    pub(crate) async fn send_err(&mut self, target: u64, msg: &str) {
         self.send_packet(
             target,
             &Packet::Error {
