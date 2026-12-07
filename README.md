@@ -45,6 +45,24 @@ cp crates/relay-server/.env.example crates/relay-server/.env
 cd crates/relay-server && cargo run
 ```
 
+End-to-end smoke test: two headless Godot processes (host and client) talk
+through a real relay. The relay must allow app ID `smoke_test` and the
+plugin's protocol version:
+
+```bash
+UDP_BIND_ADDRESS=0.0.0.0:18080 WHITELIST=smoke_test ALLOWED_VERSIONS=1.2.0_beta cargo run -p relay-server
+```
+
+```bash
+godot --headless --path examples/dev --import
+godot --headless --path examples/dev --script res://smoke_test/smoke_test.gd -- host 127.0.0.1:18080 /tmp/code.txt &
+godot --headless --path examples/dev --script res://smoke_test/smoke_test.gd -- client 127.0.0.1:18080 /tmp/code.txt
+```
+
+Both exit 0 on success. The test covers auth, hosting, the room list, joining,
+an RPC round trip and a kick. From Windows against a relay running in WSL2,
+use the WSL IP (`hostname -I`) instead of `127.0.0.1`.
+
 Plugin API: [docs/godot-plugin.md](docs/godot-plugin.md).
 Self-hosting the relay: [crates/relay-server/README.md](crates/relay-server/README.md).
 
