@@ -1,0 +1,266 @@
+# Player auth, tickets, limits and bans: design
+
+Status: plan (Dec 2026). Nothing here is implemented yet.
+
+## Problem
+
+Today a client proves nothing about itself. It sends an app ID, and the app
+ID is a string inside every copy of the game. Anyone who extracts it can use
+the relay as a free proxy. Players can't be told apart, so per-player limits
+and bans are impossible.
+
+## Rule zero: the relay never depends on the lobby
+
+Everything below is optional. A game built on this suite must keep working
+on a LAN, on a self-hosted relay, and after the official lobby is gone,
+whether shut down, unpaid or unreachable.
+
+1. **The relay decides how it trusts clients.** Auth is a relay setting, not
+   a build-time property of the game:
+
+   | `AUTH_MODES` | Who can connect | Meant for |
+   |---|---|---|
+   | `open` | Anyone. Rooms can have a password. | LAN, the embedded "host on my PC" relay, friends' self-hosted relays |
+   | `app_id` | Clients sending a whitelisted app ID (today's behavior) | Simple self-hosting, older clients |
+   | `ticket` | Clients with a ticket signed by a trusted issuer | Public relays |
+
+   Modes combine: `AUTH_MODES=ticket,app_id` accepts either. The embedded
+   relay defaults to `open`. A public relay running `open` logs a warning at
+   startup, and the traffic limits still apply.
+
+2. **Tickets are checked offline.** A relay trusts a list of issuer public
+   keys (`TICKET_ISSUERS=<name>:<ed25519 pubkey>,...`). It never calls the
+   lobby to check a ticket, so a lobby outage doesn't kick anyone out of a
+   running game.
+
+3. **Anyone can be an issuer.** The lobby is open source, and an issuer is
+   just a keypair (`relay-server keygen`). A community can run its own
+   lobby and its own relays that trust it, without asking us.
+
+4. **No phone-home.** Neither the relay nor the plugin contacts anything the
+   operator didn't configure. Heartbeats and analytics are off unless an
+   endpoint is set. There is no license check and no remote kill switch.
+
+5. **Games should expose the server choice.** Recommended game UI:
+   "Official servers / Custom relay address / LAN". The plugin API makes all
+   three the same few calls, so offering them costs the game developer
+   almost nothing. The docs will say so prominently.
+
+## Overview
+
+```
+ Game ──(1) login with proof──────────────► Lobby  ──► Identity provider
+      ◄─(2) session + player ID ───────────        (steam, device, account, …)
+      ──(3) create/join room ──────────────►
+      ◄─(4) ticket + relay address ────────  signs with issuer private key
+      ──(5) UDP connect with ticket ───────► Relay  verifies with issuer public key
+                                             Relay ──(6) heartbeat, counters──► Lobby
+                                             Relay ◄─    bans, policy updates ─
+```
+
+## Identity providers (lobby)
+
+All login methods sit behind one interface, so adding a platform later
+doesn't touch tickets, relays or the game API.
+
+```rust
+trait IdentityProvider {
+    /// "steam", "device", "account", "epic", "play_integrity", ...
+    fn id(&self) -> &'static str;
+
+    /// Checks the proof the client sent and returns who it is.
+    async fn verify(&self, app: &AppConfig, proof: &Proof) -> Result<VerifiedIdentity, AuthError>;
+}
+
+struct VerifiedIdentity {
+    provider: String,        // "steam"
+    subject: String,         // stable ID within the provider: steamid, device key hash, account id
+    display_name: Option<String>,
+    trust: TrustLevel,
+    attributes: Map,         // e.g. owns_app = true, platform = "windows"
+}
+
+enum TrustLevel {
+    Anonymous,       // device ID only
+    Account,         // an account we or an OAuth provider manage
+    Attested,        // the platform vouches the app is genuine (Play Integrity, App Attest)
+    PlatformOwner,   // the platform vouches the user owns the game (Steam, Epic, console)
+}
+```
+
+The player ID used everywhere else is `provider:subject`, for example
+`steam:76561198000000000` or `device:3f9a…`.
+
+| Provider | Proof from the client | Lobby checks | Trust | When |
+|---|---|---|---|---|
+| `device` | Signature of a lobby nonce with the device key | Signature matches the registered public key | Anonymous | **first** |
+| `account` | Email/password session or OAuth (Discord, Google, GitHub) | Session or OAuth token | Account | after device |
+| `steam` | `GetAuthTicketForWebApi` ticket (GodotSteam) | Steam Web API `AuthenticateUserTicket`, then app ownership | PlatformOwner | first platform |
+| `epic` | EOS Connect ID token (JWT) | JWT signature against Epic's keys, app/deployment IDs | PlatformOwner | later |
+| `play_integrity` | Integrity token | Google Play Integrity API verdict | Attested | later (Android) |
+| `app_attest` | App Attest assertion | Apple App Attest / DeviceCheck | Attested | later (iOS) |
+| console | Platform token (PSN, Xbox, Nintendo) | Platform service (SDK access is under NDA) | PlatformOwner | only if a game ships there |
+
+Each app picks, in the dashboard, which providers it accepts and the minimum
+trust needed for each action (for example "anyone can join, only
+`Account`+ can host public rooms").
+
+### Anonymous device ID (the first provider)
+
+- On first run the plugin creates an Ed25519 keypair and stores it in
+  `user://` (the game can pick another location). Device ID = hash of the
+  public key.
+- Login is challenge-response: the lobby sends a nonce, and the client signs
+  it. Knowing someone's device ID isn't enough to log in as them.
+- New device registrations are rate-limited per IP. An optional small
+  proof-of-work makes mass-creating identities cost CPU.
+- Deleting the key file creates a new player, which is acceptable for
+  anonymous play. Bans on anonymous IDs are therefore weak, and the docs say
+  so.
+
+## Tickets
+
+A ticket is a short, signed statement from an issuer: "this player may join
+this room on this relay, for the next minute".
+
+- Format: PASETO `v4.public` (Ed25519), via the `pasetors` crate. The
+  standard format is easier to check from other languages than a custom one.
+- Claims:
+
+  | Claim | Meaning |
+  |---|---|
+  | `iss` | Issuer name, which picks the public key |
+  | `aud` | Target relay ID (`RELAY_ID`). A ticket is useless on any other relay. |
+  | `sub` | Player ID, `provider:subject` |
+  | `app` | App ID |
+  | `room` | Room code, or `create` for a host |
+  | `trust` | Trust level |
+  | `lim` | Optional per-player limits (see Limits) |
+  | `exp` | Expiry, about 60 s after issue |
+  | `jti` | Unique ID. The relay rejects reuse until `exp`. |
+  | `key` | (later) UDP session key, encrypted to the relay's X25519 key |
+
+- **The client never holds a signing key.** Knowing the format doesn't let
+  anyone forge a ticket; that needs the issuer's private key.
+- Relays need only the issuer's public key, so community relays can be
+  trusted without sharing anything secret.
+- Key rotation: `TICKET_ISSUERS` can list several keys per issuer, and the
+  lobby signs with the newest.
+
+### Relay changes
+
+- New packet `AUTHENTICATE_TICKET { ticket }` next to the existing
+  `AUTHENTICATE { app_id, version }`. Which ones are accepted depends on
+  `AUTH_MODES`.
+- On success the relay records `sub` and `trust` on the client.
+  `ClientState::Authenticated` gains a `player: Option<PlayerId>` field
+  (`None` in `open`/`app_id` modes).
+- Used `jti`s are kept in a map until they expire, which is small because
+  tickets live for a minute.
+
+## Limits
+
+Policy is defined in the lobby, per app and per trust level. Relays enforce
+it without a database:
+
+- **In the ticket** (`lim` claim): per-player bandwidth, max room size,
+  whether this player may host.
+- **In relay config** (no lobby needed): today's global, per-client, daily
+  and session limits, plus defaults for players whose ticket has no `lim`.
+- **In the lobby**: rate of logins, ticket requests and room creation per
+  player, device and IP; concurrent sessions per player; daily bytes per
+  player and per app (from relay counters).
+
+Example app policy (edited in the dashboard, stored per app):
+
+```toml
+[providers]
+enabled = ["device", "steam"]
+
+[trust.Anonymous]
+can_host_public = false
+bandwidth_bytes_per_sec = 32768
+rooms_per_hour = 5
+
+[trust.PlatformOwner]
+can_host_public = true
+bandwidth_bytes_per_sec = 65536
+rooms_per_hour = 60
+```
+
+## Bans
+
+| Scope | Who sets it | Effect |
+|---|---|---|
+| Room | Host (kick + "ban from this room") | Relay refuses that player in that room until it closes |
+| App | Game developer (dashboard) | Lobby stops issuing tickets for that player in that app |
+| Global | Relay/lobby operator | Lobby stops issuing tickets in all apps; relays drop live sessions |
+
+- A ban targets a player ID, a device, or (short-lived, for abuse waves) an
+  IP or range. It has a reason, an author, an expiry and an audit-log entry.
+- Bans are enforced at the lobby first (no ticket is issued). For players
+  already connected, the lobby's reply to each relay heartbeat includes a
+  revocation list, and the relay kicks matching sessions. Without a lobby
+  (`open`/`app_id` modes), only room bans and a local `BANNED_IPS` list
+  apply.
+
+## Analytics
+
+Off unless an endpoint is configured. Self-hosted relays send nothing by
+default.
+
+- Relays send counters with the heartbeat: players, rooms, bytes per app,
+  disconnect reasons, rejected logins by reason, join-limit hits.
+- The lobby records events: logins per provider, tickets issued, rooms
+  created, bans.
+- The dashboard shows per-app and per-day charts: daily players, peak
+  concurrent players, bandwidth, provider mix, top abusers (player IDs that
+  hit limits).
+- Privacy: no IP addresses stored beyond the rate-limit window (hashed with
+  a rotating salt if kept at all), 30-day retention for raw events,
+  aggregates kept longer, per-player export and delete for account players.
+
+## Plugin API (Godot)
+
+```gdscript
+# Official servers, with a lobby
+var lobby := GdRelayLobby.new("https://lobby.example.com", APP_ID)
+await lobby.login_device()                       # anonymous, first provider
+# await lobby.login("steam", {ticket = Steam.getAuthTicketForWebApi("gdrelay")})
+var room := await lobby.create_room({public = true, max_players = 8})
+peer.connect_with_ticket(room.relay_address, room.ticket)
+
+# Self-hosted relay or LAN: no lobby at all
+peer.connect_to_relay("192.168.0.10:8080", APP_ID)   # app_id or open mode
+peer.host_room(false, "", "room password")
+```
+
+The lobby is a separate class. `NodeTunnelPeer` keeps working without it.
+
+## Milestones
+
+1. **Relay auth modes + ticket checking.** `AUTH_MODES`, `TICKET_ISSUERS`,
+   `AUTHENTICATE_TICKET`, `jti` replay cache, `relay-server keygen`, room
+   passwords for `open`. Testable with tickets signed by a CLI.
+2. **Lobby service with the `device` provider.** The control plane grows a
+   player API: device register/login, create/join room → ticket, relay
+   list from heartbeats.
+3. **Limits and bans.** Per-app policy, the `lim` claim, room/app/global
+   bans, the revocation list in the heartbeat reply.
+4. **Analytics.** Heartbeat counters, lobby events, dashboard charts.
+5. **Steam provider.**
+6. **`account` provider** (email + OAuth).
+7. **Ticket-carried session keys** for UDP encryption (ties into the voice
+   design's encryption milestone).
+8. Epic, Play Integrity, App Attest, consoles as games need them.
+
+## Open questions
+
+- Is room listing a lobby concern only (HTTP), or does the relay keep
+  `REQ_ROOMS` for `open`/`app_id` mode? (Leaning: keep it for lobby-less
+  modes.)
+- Should the lobby be a separate service or grow inside
+  `apps/control-plane`? (Leaning: same codebase, separate route prefix
+  `/v1/…` for players, so self-hosters deploy one thing.)
+- Ticket transport size: PASETO tokens are ~250–400 bytes, which fits in one
+  UDP packet. Confirm against paperudp's packet size limit.
