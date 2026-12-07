@@ -1,9 +1,10 @@
 .git
 **/target
+**/node_modules
+**/build
+apps/control-plane/data/
 **/.DS_Store
 **/.env
-addons/
-gdtest/
-scripts/
+godot-plugin/
 **/*.uid
 .godot/
