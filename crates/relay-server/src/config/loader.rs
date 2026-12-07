@@ -8,6 +8,14 @@ pub struct Config {
     #[serde(default = "defaults::udp_bind_address")]
     pub udp_bind_address: String,
 
+    /// How clients authenticate: any of `open`, `app_id`, `ticket`.
+    #[serde(default = "defaults::auth_modes")]
+    pub auth_modes: Vec<String>,
+
+    /// Trusted ticket issuers, `name:k4.public.…`. Needed for `ticket` mode.
+    #[serde(default = "defaults::empty_list")]
+    pub ticket_issuers: Vec<String>,
+
     #[serde(default = "defaults::whitelist")]
     pub whitelist: Vec<String>,
 
@@ -101,6 +109,8 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
         )));
     }
 
+    config.auth_settings()?;
+
     if config.traffic_interval_ms > 60_000 {
         return Err(ConfigError::Invalid(format!(
             "traffic_interval_ms ({}) is above 60000; a window that long lets a \
@@ -115,6 +125,9 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
 mod defaults {
     pub fn udp_bind_address() -> String { "0.0.0.0:8080".to_string() }
     pub fn whitelist() -> Vec<String> { vec![] }
+    /// Today's behavior, so existing configs keep working.
+    pub fn auth_modes() -> Vec<String> { vec!["app_id".to_string()] }
+    pub fn empty_list() -> Vec<String> { vec![] }
     pub fn allowed_versions() -> Vec<String> { vec![] }
     pub fn empty_string() -> String { "".to_string() }
 
@@ -136,6 +149,8 @@ mod tests {
     fn valid() -> Config {
         Config {
             udp_bind_address: defaults::udp_bind_address(),
+            auth_modes: defaults::auth_modes(),
+            ticket_issuers: defaults::empty_list(),
             whitelist: defaults::whitelist(),
             allowed_versions: defaults::allowed_versions(),
             remote_whitelist_endpoint: defaults::empty_string(),
@@ -190,6 +205,55 @@ mod tests {
         config.max_client_bytes_per_sec = config.max_global_bytes_per_sec;
 
         assert!(validate(&config).is_ok());
+    }
+
+    fn modes(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn unknown_or_empty_auth_modes_are_rejected() {
+        let mut config = valid();
+        config.auth_modes = modes(&["tickets"]);
+        assert!(validate(&config).is_err());
+
+        config.auth_modes = vec![];
+        assert!(validate(&config).is_err());
+    }
+
+    #[test]
+    fn ticket_mode_needs_issuers_and_a_relay_id() {
+        let (_, public) = nodetunnel_ticket::generate_keypair().unwrap();
+
+        let mut config = valid();
+        config.auth_modes = modes(&["ticket"]);
+        config.relay_id = "relay-1".into();
+        assert!(validate(&config).is_err(), "no issuers");
+
+        config.ticket_issuers = vec![format!("lobby:{public}")];
+        assert!(validate(&config).is_ok());
+
+        config.relay_id = " ".into();
+        assert!(validate(&config).is_err(), "blank relay_id");
+
+        config.relay_id = "relay-1".into();
+        config.ticket_issuers = vec!["lobby:k4.public.garbage".into()];
+        assert!(validate(&config).is_err(), "bad key");
+    }
+
+    #[test]
+    fn issuers_without_ticket_mode_are_rejected() {
+        let mut config = valid();
+        config.ticket_issuers = vec!["lobby:k4.public.AAAA".into()];
+        assert!(validate(&config).is_err());
+    }
+
+    #[test]
+    fn modes_combine() {
+        let mut config = valid();
+        config.auth_modes = modes(&["open", " app_id "]);
+        let auth = config.auth_settings().unwrap();
+        assert!(auth.modes.open && auth.modes.app_id && !auth.modes.ticket);
     }
 
     #[test]

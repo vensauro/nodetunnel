@@ -7,7 +7,8 @@ use crate::config::loader::Config;
 use nodetunnel_protocol::packet::Packet;
 use crate::relay::apps::Apps;
 use crate::relay::clients::{ClientState, Clients};
-use crate::relay::handlers::auth::AuthHandler;
+use crate::relay::handlers::auth::{AuthHandler, AuthState};
+use crate::relay::replay::ReplayCache;
 use crate::relay::handlers::disconnect::DisconnectHandler;
 use crate::relay::handlers::game_data::GameDataHandler;
 use crate::relay::handlers::room::RoomHandler;
@@ -20,7 +21,7 @@ pub struct RelayServer {
     udp: PaperInterface,
     http_client: reqwest::Client,
 
-    whitelist: Whitelist,
+    auth: AuthState,
     whitelist_results: mpsc::UnboundedReceiver<RemoteResult>,
     join_limiter: JoinLimiter,
 
@@ -36,6 +37,12 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// Sessions idle for longer than this are considered dead and removed.
 /// Clients send a keepalive every 5s, so this tolerates two lost keepalives.
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
 
 #[derive(Serialize)]
 struct Heartbeat<'a> {
@@ -66,16 +73,24 @@ impl RelayServer {
             )
         };
 
-        if whitelist.is_empty() {
-            warn!("WHITELIST is empty and no remote whitelist is set: every app will be rejected. Set WHITELIST=* to allow all apps.");
-        } else if whitelist.allows_everything() {
+        let settings = config.auth_settings().expect("auth settings are checked when the config loads");
+        let modes = settings.modes;
+        info!("auth modes: open={} app_id={} ticket={}", modes.open, modes.app_id, modes.ticket);
+        if modes.open {
+            warn!("AUTH_MODES includes open: any client can use this relay. Fine for LAN and private relays, not for public ones.");
+        } else if modes.app_id && whitelist.is_empty() {
+            warn!("WHITELIST is empty and no remote whitelist is set: every app ID will be rejected. Set WHITELIST=* to allow all apps.");
+        } else if modes.app_id && whitelist.allows_everything() {
             warn!("WHITELIST=* allows every app ID to use this relay");
+        }
+        if let Some(verifier) = &settings.verifier {
+            info!("accepting tickets from {} issuer(s) for relay {}", verifier.issuer_count(), config.relay_id);
         }
 
         Self {
             udp: transport,
             http_client,
-            whitelist,
+            auth: AuthState { settings, whitelist, replay: ReplayCache::new() },
             whitelist_results,
             join_limiter: JoinLimiter::new(),
             config,
@@ -108,7 +123,7 @@ impl RelayServer {
                 Some(result) = self.whitelist_results.recv() => {
                     AuthHandler::new(
                         &mut self.udp,
-                        &mut self.whitelist,
+                        &mut self.auth,
                         &mut self.clients,
                         &mut self.apps,
                         &self.config,
@@ -117,6 +132,7 @@ impl RelayServer {
 
                 _ = cleanup.tick() => {
                     self.join_limiter.prune(Instant::now());
+                    self.auth.replay.prune(unix_now());
                     // TODO: remove magic numbers
                     for (client_id, reason) in self.udp.connection_manager.expired_sessions(SESSION_IDLE_TIMEOUT) {
                         DisconnectHandler::new(
@@ -216,11 +232,20 @@ impl RelayServer {
             Packet::Authenticate { app_id, version } => {
                 AuthHandler::new(
                     &mut self.udp,
-                    &mut self.whitelist,
+                    &mut self.auth,
                     &mut self.clients,
                     &mut self.apps,
                     &self.config
                 ).authenticate_client(from_client_id, app_id, version).await;
+            }
+            Packet::AuthenticateTicket { version, ticket } => {
+                AuthHandler::new(
+                    &mut self.udp,
+                    &mut self.auth,
+                    &mut self.clients,
+                    &mut self.apps,
+                    &self.config
+                ).authenticate_ticket(from_client_id, ticket, version).await;
             }
             _ => {
                 // TODO: should probably alert the client that they need to authenticate first!
@@ -231,6 +256,19 @@ impl RelayServer {
 
     /// Delegates packets to various handlers when the client is authenticated, but not in a room.
     async fn handle_authenticated_packet(&mut self, from_client_id: u64, client_app_id: u64, packet: &Packet) {
+        let grant = self.clients.get(from_client_id).map(|c| c.room_grant.clone()).unwrap_or_default();
+        let allowed = match packet {
+            Packet::CreateRoom { .. } => grant.allows_create(),
+            Packet::ReqJoin { room_id, .. } => grant.allows_join(room_id),
+            _ => true,
+        };
+        if !allowed {
+            warn!("client {} tried a room action its ticket does not allow: {:?}", from_client_id, packet);
+            RoomHandler::new(&mut self.udp, &mut self.apps, &mut self.clients)
+                .send_err(from_client_id, "Your ticket does not allow this room").await;
+            return;
+        }
+
         let mut rh = RoomHandler::new(
             &mut self.udp,
             &mut self.apps,

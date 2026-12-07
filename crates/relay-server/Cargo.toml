@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 nodetunnel-protocol.workspace = true
+nodetunnel-ticket.workspace = true
 paperudp.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

@@ -4,6 +4,9 @@ use crate::packet::RoomInfo;
 // Must match the client.
 pub const MAX_STRING_LEN: usize = 256;
 
+// Signed join tickets (see the nodetunnel-ticket crate). Keeps the packet under 1200 bytes.
+pub const MAX_TICKET_LEN: usize = 1024;
+
 // Two 4-byte lengths.
 pub const MIN_ROOM_INFO_BYTES: usize = 8;
 
@@ -54,6 +57,31 @@ pub fn read_string(bytes: &[u8]) -> Result<(String, &[u8]), ProtocolError> {
     let remaining = &rest[len..];
 
     Ok((String::from_utf8(string_bytes.to_vec())?, remaining))
+}
+
+pub fn read_bytes(bytes: &[u8], max: usize) -> Result<(Vec<u8>, &[u8]), ProtocolError> {
+    let (len, rest) = read_i32(bytes)?;
+
+    let Ok(len) = usize::try_from(len) else {
+        return Err(ProtocolError::NegativeLength(len));
+    };
+
+    if len > max {
+        return Err(ProtocolError::TooLong { len, max });
+    }
+
+    if rest.len() < len {
+        return Err(ProtocolError::NotEnoughBytes(
+            format!("for bytes (need {} bytes, have {})", len, rest.len())
+        ));
+    }
+
+    Ok((rest[..len].to_vec(), &rest[len..]))
+}
+
+pub fn push_bytes(buf: &mut Vec<u8>, value: &[u8]) {
+    buf.extend((value.len() as i32).to_be_bytes());
+    buf.extend(value);
 }
 
 pub fn push_string(buf: &mut Vec<u8>, value: &str) {

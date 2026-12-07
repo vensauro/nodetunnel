@@ -31,6 +31,19 @@ cp .env.example .env
 ```
 Then edit the `.env` as required. Once you have an app ID you should add it to the `WHITELIST` (this is also where you change the port). An empty `WHITELIST` rejects every app; `WHITELIST=*` allows any app ID.
 
+`AUTH_MODES` picks how clients get in, and modes combine:
+
+- `open`: any app ID, no whitelist. For LAN and private relays.
+- `app_id` (default): app IDs on the whitelist.
+- `ticket`: tickets signed by an issuer listed in `TICKET_ISSUERS`, for public relays. Needs `RELAY_ID`, because a ticket only works on the relay it names. Make an issuer key and test tickets with:
+
+```bash
+cargo run -p nodetunnel-ticket -- keygen
+cargo run -p nodetunnel-ticket -- sign --key env:SECRET --issuer lobby --relay <RELAY_ID> --app <app_id>
+```
+
+See [docs/design/player-auth.md](../../docs/design/player-auth.md).
+
 ---
 
 Dont forget to portforward the used port (default:8080/udp) on the device hosting this server (which may require using an external panel for hosting services such as AWS, Oracle etc.)

@@ -1,10 +1,12 @@
 use std::time::Instant;
 use tracing::{info, warn};
+use crate::config::auth::AuthSettings;
 use crate::config::loader::Config;
 use nodetunnel_protocol::packet::Packet;
 use crate::relay::apps::Apps;
-use crate::relay::clients::{ClientState, Clients};
-use crate::relay::whitelist::{Decision, RemoteResult, Whitelist};
+use crate::relay::clients::{ClientState, Clients, Player};
+use crate::relay::replay::ReplayCache;
+use crate::relay::whitelist::{is_valid_app_id, Decision, RemoteResult, Whitelist};
 use crate::udp::common::{TrafficClass, TransferChannel};
 use crate::udp::paper_interface::PaperInterface;
 
@@ -19,9 +21,16 @@ fn client_safe_error(msg: &str) -> String {
     msg.chars().take(MAX_ERROR_MESSAGE_CHARS).collect()
 }
 
+/// Everything the relay keeps to decide who may connect.
+pub struct AuthState {
+    pub settings: AuthSettings,
+    pub whitelist: Whitelist,
+    pub replay: ReplayCache,
+}
+
 pub struct AuthHandler<'a> {
     udp: &'a mut PaperInterface,
-    whitelist: &'a mut Whitelist,
+    auth: &'a mut AuthState,
 
     clients: &'a mut Clients,
     apps: &'a mut Apps,
@@ -30,43 +39,69 @@ pub struct AuthHandler<'a> {
 
 impl<'a> AuthHandler<'a> {
     pub fn new(udp: &'a mut PaperInterface,
-               whitelist: &'a mut Whitelist,
+               auth: &'a mut AuthState,
                clients: &'a mut Clients,
                apps: &'a mut Apps,
                config: &'a Config
     ) -> Self {
         Self {
             udp,
-            whitelist,
+            auth,
             clients,
             apps,
             config
         }
     }
 
-    pub async fn authenticate_client(&mut self, sender_id: u64, app_token: &str, version: &str) {
+    /// Checks what every auth packet has in common. Returns `false` if the
+    /// client was rejected or is still waiting on an earlier attempt.
+    async fn precheck(&mut self, sender_id: u64, version: &str) -> bool {
         match self.clients.get(sender_id) {
-            Some(client) if client.auth_pending => return,
+            Some(client) if client.auth_pending => return false,
             Some(_) => {}
             None => {
                 warn!("attempted to authenticate a missing client {}", sender_id);
-                return;
+                return false;
             }
         }
 
         if !self.is_version_allowed(version) {
             let msg = format!("Version {version} is not allowed.");
             self.reject(sender_id, &msg).await;
-            return;
+            return false;
         }
 
         if self.clients.player_count() >= MAX_PLAYERS {
             warn!("rejecting {}: already at the {} player cap", sender_id, MAX_PLAYERS);
             self.reject(sender_id, "Server is full").await;
+            return false;
+        }
+
+        true
+    }
+
+    /// `AUTHENTICATE { app_id }`, accepted in `open` and `app_id` modes.
+    pub async fn authenticate_client(&mut self, sender_id: u64, app_token: &str, version: &str) {
+        let modes = self.auth.settings.modes;
+        if !modes.accepts_app_id() {
+            self.reject(sender_id, "This relay requires a ticket").await;
             return;
         }
 
-        match self.whitelist.check(sender_id, app_token, Instant::now()) {
+        if !self.precheck(sender_id, version).await {
+            return;
+        }
+
+        if modes.open {
+            if is_valid_app_id(app_token) {
+                self.accept(sender_id, app_token).await;
+            } else {
+                self.reject_app(sender_id, app_token).await;
+            }
+            return;
+        }
+
+        match self.auth.whitelist.check(sender_id, app_token, Instant::now()) {
             Decision::Allowed => self.accept(sender_id, app_token).await,
             Decision::Denied => self.reject_app(sender_id, app_token).await,
             Decision::Busy => {
@@ -81,9 +116,53 @@ impl<'a> AuthHandler<'a> {
         }
     }
 
+    /// `AUTHENTICATE_TICKET { ticket }`, accepted in `ticket` mode.
+    /// The signature, expiry and audience are checked offline.
+    pub async fn authenticate_ticket(&mut self, sender_id: u64, ticket: &[u8], version: &str) {
+        let Some(verifier) = &self.auth.settings.verifier else {
+            self.reject(sender_id, "This relay does not accept tickets").await;
+            return;
+        };
+
+        let ticket = match verifier.verify(ticket) {
+            Ok(ticket) => ticket,
+            Err(e) => {
+                info!("rejecting ticket from {}: {}", sender_id, e);
+                self.reject(sender_id, &format!("Invalid ticket: {e}")).await;
+                return;
+            }
+        };
+
+        if !self.precheck(sender_id, version).await {
+            return;
+        }
+
+        // Only after the other checks, so a client rejected for being over
+        // the cap can retry with the same ticket.
+        if !self.auth.replay.first_use(&ticket.id, ticket.expires_at) {
+            warn!("rejecting {}: ticket {} was already used", sender_id, ticket.id);
+            self.reject(sender_id, "Ticket was already used").await;
+            return;
+        }
+
+        if let Some(client) = self.clients.get_mut(sender_id) {
+            client.player = Some(Player {
+                issuer: ticket.issuer.clone(),
+                id: ticket.player.clone(),
+                trust: ticket.trust,
+            });
+            client.room_grant = ticket.room.clone();
+        }
+        info!(
+            "client {} is {} ({:?}, issuer {})",
+            sender_id, ticket.player, ticket.trust, ticket.issuer
+        );
+        self.accept(sender_id, &ticket.app).await;
+    }
+
     /// Finishes the authentications that were waiting on a remote app check.
     pub async fn complete_remote_check(&mut self, result: &RemoteResult) {
-        for client_id in self.whitelist.complete(result, Instant::now()) {
+        for client_id in self.auth.whitelist.complete(result, Instant::now()) {
             let Some(client) = self.clients.get_mut(client_id) else {
                 continue; // disconnected while waiting
             };

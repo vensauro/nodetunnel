@@ -1,6 +1,6 @@
 use crate::ids::*;
 use crate::error::ProtocolError;
-use crate::serialize::{push_bool, push_i32, push_string, push_u64, push_vec_room_info, read_bool, read_i32, read_string, read_u64, read_vec_room_info};
+use crate::serialize::{push_bytes, read_bytes, MAX_TICKET_LEN, push_bool, push_i32, push_string, push_u64, push_vec_room_info, read_bool, read_i32, read_string, read_u64, read_vec_room_info};
 
 #[derive(Debug, Clone)]
 pub struct RoomInfo {
@@ -11,6 +11,7 @@ pub struct RoomInfo {
 #[derive(Debug, Clone)]
 pub enum Packet {
     Authenticate { app_id: String, version: String },
+    AuthenticateTicket { version: String, ticket: Vec<u8> },
     ClientAuthenticated,
     CreateRoom { is_public: bool, metadata: String },
     ReqRooms,
@@ -37,8 +38,8 @@ impl Packet {
         };
 
         match packet_id {
-            AUTHENTICATE | CREATE_ROOM | JOIN_ROOM | GAME_DATA | REQ_ROOMS | UPDATE_ROOM
-            | JOIN_RES | LEAVE | KICK_PEER => Self::from_bytes(bytes),
+            AUTHENTICATE | AUTHENTICATE_TICKET | CREATE_ROOM | JOIN_ROOM | GAME_DATA | REQ_ROOMS
+            | UPDATE_ROOM | JOIN_RES | LEAVE | KICK_PEER => Self::from_bytes(bytes),
 
             CLIENT_AUTHENTICATED | CONNECTED_TO_ROOM | PEER_JOINED | PEER_LEFT
             | FORCE_DISCONNECT | ERROR_PACKET | GET_ROOMS | PEER_JOIN_ATTEMPT => {
@@ -60,8 +61,8 @@ impl Packet {
             | FORCE_DISCONNECT | ERROR_PACKET | GET_ROOMS | PEER_JOIN_ATTEMPT
             | GAME_DATA => Self::from_bytes(bytes),
 
-            AUTHENTICATE | CREATE_ROOM | JOIN_ROOM | REQ_ROOMS | UPDATE_ROOM | JOIN_RES
-            | LEAVE | KICK_PEER => Err(ProtocolError::UnexpectedDirection(packet_id)),
+            AUTHENTICATE | AUTHENTICATE_TICKET | CREATE_ROOM | JOIN_ROOM | REQ_ROOMS | UPDATE_ROOM
+            | JOIN_RES | LEAVE | KICK_PEER => Err(ProtocolError::UnexpectedDirection(packet_id)),
 
             _ => Err(ProtocolError::UnknownPacketType(packet_id)),
         }
@@ -80,6 +81,12 @@ impl Packet {
                 let (app_id, r) = read_string(rest)?;
                 let (version, _) = read_string(r)?;
                 Packet::Authenticate { app_id, version }
+            }
+
+            AUTHENTICATE_TICKET => {
+                let (version, r) = read_string(rest)?;
+                let (ticket, _) = read_bytes(r, MAX_TICKET_LEN)?;
+                Packet::AuthenticateTicket { version, ticket }
             }
 
             CLIENT_AUTHENTICATED => Packet::ClientAuthenticated,
@@ -178,6 +185,12 @@ impl Packet {
                 buf.push(AUTHENTICATE);
                 push_string(&mut buf, app_id);
                 push_string(&mut buf, version);
+            }
+
+            Packet::AuthenticateTicket { version, ticket } => {
+                buf.push(AUTHENTICATE_TICKET);
+                push_string(&mut buf, version);
+                push_bytes(&mut buf, ticket);
             }
 
             Packet::ClientAuthenticated => {
@@ -282,6 +295,23 @@ mod tests {
         };
         assert_eq!(room_id, "ABCDE");
         assert_eq!(metadata, "{}");
+    }
+
+    #[test]
+    fn round_trip_ticket() {
+        let ticket = vec![b'v'; 400];
+        let bytes = Packet::AuthenticateTicket { version: "1.0".into(), ticket: ticket.clone() }.to_bytes();
+        let Packet::AuthenticateTicket { version, ticket: got } = Packet::from_client_bytes(&bytes).unwrap() else {
+            panic!("wrong packet type");
+        };
+        assert_eq!(version, "1.0");
+        assert_eq!(got, ticket);
+    }
+
+    #[test]
+    fn oversized_ticket_is_rejected() {
+        let bytes = Packet::AuthenticateTicket { version: "1.0".into(), ticket: vec![0; MAX_TICKET_LEN + 1] }.to_bytes();
+        assert!(matches!(Packet::from_client_bytes(&bytes), Err(ProtocolError::TooLong { .. })));
     }
 
     #[test]
