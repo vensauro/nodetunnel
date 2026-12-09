@@ -63,6 +63,21 @@ pub struct Config {
     #[serde(default)]
     pub challenge_secret: String,
 
+    /// Token for the `/v1/admin` API (`X-Admin-Token`). Empty disables it.
+    #[serde(default)]
+    pub admin_token: String,
+
+    /// Policy for apps without their own, as JSON (see policy.rs).
+    /// Empty allows everything.
+    #[serde(default)]
+    pub default_policy: String,
+
+    /// Player bans younger than this are sent to relays with every heartbeat
+    /// reply, so they kick connected players. Keep it above the relays'
+    /// `MAX_SESSION_SECS`.
+    #[serde(default = "defaults::revocation_window_secs")]
+    pub revocation_window_secs: u64,
+
     /// Read the client IP from `X-Forwarded-For`. Only behind a proxy you run.
     #[serde(default)]
     pub trust_proxy: bool,
@@ -98,6 +113,7 @@ impl Config {
         if self.ticket_ttl_secs == 0 || self.ticket_ttl_secs > 600 {
             return invalid("TICKET_TTL_SECS must be 1..=600; tickets are meant to be short-lived");
         }
+        self.parsed_default_policy().map_err(ConfigError::Invalid)?;
         if self.session_ttl_secs == 0 {
             return invalid("SESSION_TTL_SECS must be positive");
         }
@@ -114,7 +130,20 @@ impl Config {
     }
 }
 
+impl Config {
+    pub fn parsed_default_policy(&self) -> Result<crate::policy::AppPolicy, String> {
+        if self.default_policy.trim().is_empty() {
+            return Ok(crate::policy::AppPolicy::default());
+        }
+        let policy: crate::policy::AppPolicy = serde_json::from_str(&self.default_policy)
+            .map_err(|e| format!("DEFAULT_POLICY: {e}"))?;
+        policy.validate().map_err(|e| format!("DEFAULT_POLICY: {e}"))?;
+        Ok(policy)
+    }
+}
+
 pub mod defaults {
+    pub fn revocation_window_secs() -> u64 { 6 * 60 * 60 }
     pub fn bind_address() -> String { "0.0.0.0:8090".into() }
     pub fn database_url() -> String { "sqlite://lobby.db".into() }
     pub fn issuer_name() -> String { "lobby".into() }

@@ -124,6 +124,12 @@ func kick_peer(id: int) -> void:
 	multiplayer.multiplayer_peer.disconnect_peer(id)
 ```
 
+To also keep the peer out of this room until it closes, ban it instead. The relay recognizes it by player ID when it connected with a ticket, otherwise by IP address:
+```python
+func ban_peer(id: int) -> void:
+	multiplayer.multiplayer_peer.ban_peer(id)
+```
+
 ### What Next?
 After joining or hosting a room, everything remains the same as `ENetMultiplayerPeer`. Use `multiplayer.peer_connected` signals, `MultiplayerSynchronizers`, Spawners, etc.!
 

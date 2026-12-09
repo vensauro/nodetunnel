@@ -69,6 +69,32 @@ impl<'a> DisconnectHandler<'a> {
         self.drop_client(target, "Kicked by host").await;
     }
 
+    /// Kicks a peer and bans it from the room until the room closes.
+    pub async fn ban_peer(&mut self, sender_id: u64, app_id: u64, room_id: u64, peer_id: i32) {
+        let target = {
+            let Some(room) = self.apps.get_mut(app_id).and_then(|app| app.rooms.get(room_id)) else {
+                warn!("{} had invalid room on ban", sender_id);
+                return;
+            };
+            if room.get_host() != sender_id {
+                warn!("{} tried to ban a peer without being the host", sender_id);
+                return;
+            }
+            match room.gd_to_client(peer_id) {
+                Some(target) if target != sender_id => target,
+                _ => return,
+            }
+        };
+
+        if let Some(key) = super::ban_key(self.clients, self.udp, target) {
+            if let Some(room) = self.apps.get_mut(app_id).and_then(|app| app.rooms.get_mut(room_id)) {
+                info!("room {} bans {:?}", room.join_code, key);
+                room.ban(key);
+            }
+        }
+        self.drop_client(target, "Banned by host").await;
+    }
+
     pub async fn drop_client(&mut self, client_id: u64, reason: &str) {
         self.handle_disconnect(client_id).await;
         self.notify_and_disconnect(client_id, reason).await;
@@ -246,6 +272,33 @@ mod tests {
 
         assert!(!f.gd_in_room(PEER_GD));
         assert!(f.clients.get(PEER).is_none());
+        assert!(f.gd_in_room(OTHER_GD));
+    }
+
+    #[tokio::test]
+    async fn a_banned_peer_is_kicked_and_cannot_rejoin() {
+        let mut f = Fixture::new().await;
+        let (app_id, room_id) = (f.app_id, f.room_id);
+        f.clients.get_mut(PEER).unwrap().player = Some(crate::relay::clients::Player {
+            issuer: "lobby".into(),
+            id: "device:peer".into(),
+            trust: nodetunnel_ticket::Trust::Anonymous,
+        });
+
+        f.handler().ban_peer(HOST, app_id, room_id, PEER_GD).await;
+
+        assert!(!f.gd_in_room(PEER_GD));
+        let room = f.apps.get(app_id).unwrap().rooms.get(room_id).unwrap();
+        assert!(room.is_banned(&[crate::relay::rooms::BanKey::Player("device:peer".into())]));
+    }
+
+    #[tokio::test]
+    async fn a_non_host_cannot_ban() {
+        let mut f = Fixture::new().await;
+        let (app_id, room_id) = (f.app_id, f.room_id);
+
+        f.handler().ban_peer(PEER, app_id, room_id, OTHER_GD).await;
+
         assert!(f.gd_in_room(OTHER_GD));
     }
 

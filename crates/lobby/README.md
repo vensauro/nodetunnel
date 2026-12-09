@@ -39,8 +39,56 @@ take `Authorization: Bearer <session>`.
 | `GET /v1/rooms` 🔒 | | `{rooms: [{code, metadata, players, relay_id}]}` (public rooms of the session's app) |
 | `POST /v1/rooms` 🔒 | | `{relay_id, relay_address, ticket, expires_in}`: host a new room |
 | `POST /v1/rooms/{code}/join` 🔒 | | same, to join room `code` |
-| `POST /v1/relays/heartbeat` | relay heartbeat, `X-Relay-Token` | 204 |
+| `POST /v1/relays/heartbeat` | relay heartbeat, `X-Relay-Token` | `{revoked: [{player, app, reason}]}`: player bans for the relay to apply |
 | `GET /health` | | `ok` |
+
+### Admin API
+
+Enabled by `ADMIN_TOKEN`; send it as `X-Admin-Token`. Meant for operators and
+the control plane. Every change is written to the audit log with its actor.
+
+| Call | Body / query | Returns |
+|---|---|---|
+| `GET /v1/admin/apps/{app}/policy` | | `{app, custom, policy}` (the default policy if none is set) |
+| `PUT /v1/admin/apps/{app}/policy` | `{actor, policy}` | the stored policy |
+| `DELETE /v1/admin/apps/{app}/policy?actor=` | | 204, back to `DEFAULT_POLICY` |
+| `GET /v1/admin/bans?app=&target=&all=&limit=` | | active bans (`all=true` adds lifted/expired) |
+| `POST /v1/admin/bans` | `{scope, app?, target_kind, target, reason, author, expires_in_secs?}` | 201 + the ban |
+| `DELETE /v1/admin/bans/{id}?actor=` | | 204, lifts it |
+| `GET /v1/admin/audit?app=&limit=` | | newest first |
+
+### Policy
+
+Per app, JSON. A trust entry overrides `default` field by field; anything
+missing is allowed / unlimited.
+
+```json
+{
+  "providers": ["device"],
+  "default": { "max_room_size": 16, "bandwidth_bytes_per_sec": 65536 },
+  "trust": {
+    "anonymous": { "can_host_public": false, "bandwidth_bytes_per_sec": 32768, "rooms_per_hour": 5 }
+  }
+}
+```
+
+| Field | Enforced by |
+|---|---|
+| `providers` | lobby: login providers the app accepts |
+| `can_join`, `can_host`, `rooms_per_hour` | lobby: refuses the ticket |
+| `can_host_public`, `max_room_size`, `bandwidth_bytes_per_sec` | relay, from the ticket's `lim` claim |
+
+### Bans
+
+- `scope`: `app` (needs `app`) or `global`.
+- `target_kind`: `player` (`device:…`) or `ip` (an address or CIDR range).
+- A player ban ends the player's sessions at once and refuses new logins and
+  tickets. Relays learn about it from the next heartbeat reply and kick the
+  player (`HEARTBEAT_INTERVAL_SECS` on the relay, 30 s by default).
+- An IP ban refuses challenges and logins from that range.
+- Players see "You are banned" (with the end date for temporary bans); the
+  reason is only for moderators.
+- Room bans are the host's (`NodeTunnelPeer.ban_peer`) and live on the relay.
 
 ### Device login
 

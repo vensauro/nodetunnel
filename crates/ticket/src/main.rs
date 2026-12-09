@@ -6,14 +6,16 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
-use nodetunnel_ticket::{generate_keypair, RoomGrant, SigningKey, TicketRequest, Trust};
+use nodetunnel_ticket::{generate_keypair, Limits, RoomGrant, SigningKey, TicketRequest, Trust};
 
 const USAGE: &str = "\
 usage:
   nodetunnel-ticket keygen
   nodetunnel-ticket sign --key <k4.secret…|env:VAR> --issuer <name> --relay <RELAY_ID>
                          --app <app_id> [--player <id>] [--room create|<code>]
-                         [--trust anonymous|account|attested|platform_owner] [--ttl <seconds>]";
+                         [--trust anonymous|account|attested|platform_owner] [--ttl <seconds>]
+                         [--bandwidth <bytes/s>] [--room-size <n>] [--host true|false]
+                         [--host-public true|false]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -49,6 +51,8 @@ fn sign(args: &[String]) -> Result<(), String> {
     let mut room = RoomGrant::Any;
     let mut trust = Trust::Anonymous;
     let mut ttl = 300u64;
+    let mut limits = Limits::default();
+    let flag_bool = |v: &str| v.parse::<bool>().map_err(|_| format!("expected true or false, got `{v}`"));
 
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -62,6 +66,10 @@ fn sign(args: &[String]) -> Result<(), String> {
             "--room" => room = if value == "create" { RoomGrant::Create } else { RoomGrant::Join(value) },
             "--trust" => trust = Trust::parse(&value).ok_or_else(|| format!("unknown trust `{value}`"))?,
             "--ttl" => ttl = value.parse().map_err(|_| format!("bad --ttl `{value}`"))?,
+            "--bandwidth" => limits.bandwidth_bytes_per_sec = Some(value.parse().map_err(|_| format!("bad --bandwidth `{value}`"))?),
+            "--room-size" => limits.max_room_size = Some(value.parse().map_err(|_| format!("bad --room-size `{value}`"))?),
+            "--host" => limits.can_host = Some(flag_bool(&value)?),
+            "--host-public" => limits.can_host_public = Some(flag_bool(&value)?),
             _ => return Err(format!("unknown flag {flag}\n{USAGE}")),
         }
     }
@@ -81,6 +89,7 @@ fn sign(args: &[String]) -> Result<(), String> {
             app: app.ok_or_else(|| missing("--app"))?,
             room,
             trust,
+            limits,
             ttl: Duration::from_secs(ttl),
         })
         .map_err(|e| e.to_string())?;

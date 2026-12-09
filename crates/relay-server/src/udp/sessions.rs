@@ -108,6 +108,15 @@ impl ConnectionManager {
         self.id_to_session.get_mut(&id).expect("session exists")
     }
 
+    /// Lowers one client's egress rate, e.g. from its ticket's limits.
+    /// Never raises it above the relay's own per-client limit.
+    pub fn set_client_rate(&mut self, id: u64, bytes_per_sec: u64) {
+        let rate = bytes_per_sec.clamp(1, self.limits.client_bytes_per_sec);
+        if let Some(session) = self.id_to_session.get_mut(&id) {
+            session.traffic = BandwidthLimiter::per_second(rate, self.limits.interval, Instant::now());
+        }
+    }
+
     pub fn get_by_id(&mut self, id: &u64) -> Option<&mut ClientSession> {
         self.id_to_session.get_mut(id)
     }
@@ -201,6 +210,19 @@ mod tests {
     }
 
     const TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn ticket_rates_lower_a_client_but_never_raise_it() {
+        let mut cm = manager();
+        let id = cm.create_session("1.2.3.4:5000".parse().unwrap()).id;
+        let default = cm.get_by_id(&id).unwrap().traffic.window_allowance();
+
+        cm.set_client_rate(id, 32768);
+        assert_eq!(cm.get_by_id(&id).unwrap().traffic.window_allowance(), default / 2);
+
+        cm.set_client_rate(id, 10_000_000);
+        assert_eq!(cm.get_by_id(&id).unwrap().traffic.window_allowance(), default, "capped at the relay limit");
+    }
 
     #[test]
     fn a_spent_resend_budget_does_not_disconnect_a_live_session() {

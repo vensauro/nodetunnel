@@ -1,6 +1,6 @@
 # Player auth, tickets, limits and bans: design
 
-Status: milestones 1 and 2 are implemented (Dec 2026); the rest is a plan.
+Status: milestones 1 to 3 are implemented (Dec 2026); the rest is a plan.
 
 ## Problem
 
@@ -171,21 +171,18 @@ it without a database:
   player, device and IP; concurrent sessions per player; daily bytes per
   player and per app (from relay counters).
 
-Example app policy (edited in the dashboard, stored per app):
+Example app policy (stored per app in the lobby, set through its admin API;
+the dashboard will edit it later):
 
-```toml
-[providers]
-enabled = ["device", "steam"]
-
-[trust.Anonymous]
-can_host_public = false
-bandwidth_bytes_per_sec = 32768
-rooms_per_hour = 5
-
-[trust.PlatformOwner]
-can_host_public = true
-bandwidth_bytes_per_sec = 65536
-rooms_per_hour = 60
+```json
+{
+  "providers": ["device", "steam"],
+  "default": { "max_room_size": 16 },
+  "trust": {
+    "anonymous":      { "can_host_public": false, "bandwidth_bytes_per_sec": 32768, "rooms_per_hour": 5 },
+    "platform_owner": { "bandwidth_bytes_per_sec": 65536, "rooms_per_hour": 60 }
+  }
+}
 ```
 
 ## Bans
@@ -250,8 +247,10 @@ The lobby is a separate class. `NodeTunnelPeer` keeps working without it.
    relays and rooms learned from relay heartbeats (sent within a second of
    a room change). Plugin: `NodeTunnelLobby` (GDScript) and
    `NodeTunnelDeviceKey`. See `crates/lobby/README.md`.
-3. **Limits and bans.** Per-app policy, the `lim` claim, room/app/global
-   bans, the revocation list in the heartbeat reply.
+3. **Limits and bans** (done). Per-app policy in the lobby (admin API,
+   audit log), the `lim` claim (bandwidth, room size, hosting) enforced by
+   relays, room bans (`ban_peer`), app/global player and IP bans in the
+   lobby, revocations in heartbeat replies, `BANNED_IPS` on relays.
 4. **Analytics.** Heartbeat counters, lobby events, dashboard charts.
 5. **Steam provider.**
 6. **`account` provider** (email + OAuth).
@@ -282,6 +281,19 @@ The lobby is a separate class. `NodeTunnelPeer` keeps working without it.
   exist. The lobby keeps relays and rooms in memory and rebuilds them from
   heartbeats after a restart; devices and sessions are in SQLite. Running
   several lobby instances needs a shared store for both (later).
+- **Policy is JSON, edited through the lobby's admin API** (`X-Admin-Token`)
+  until the dashboard grows a policy page. The control plane will call the
+  same API.
+- **Ban reasons stay private.** Players see "You are banned" and, for a
+  temporary ban, its end; the reason and author are for moderators and the
+  audit log.
+- **Room bans key on the player ID** when the client has a ticket, and on
+  the IP address otherwise.
+- **Revocations are bans from the last `REVOCATION_WINDOW_SECS`** (6 h),
+  sent in every heartbeat reply. Older bans need no revocation: the player
+  got no ticket since, and relay sessions end after `MAX_SESSION_SECS`.
+- Device bans are player bans for now: with only the `device` provider a
+  player is a device. Linking devices to accounts comes with that provider.
 - Room passwords (milestone 1 in the first draft) are left out of milestone
   1. Hosts can already reject joins with `join_validation`, checking
   whatever the joiner sent as metadata. A relay-enforced password comes

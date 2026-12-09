@@ -19,6 +19,10 @@ pub struct Config {
     #[serde(default = "defaults::whitelist")]
     pub whitelist: Vec<String>,
 
+    /// IPs or CIDR ranges refused at authentication, e.g. `203.0.113.7,198.51.100.0/24`.
+    #[serde(default = "defaults::empty_list")]
+    pub banned_ips: Vec<String>,
+
     #[serde(default = "defaults::allowed_versions")]
     pub allowed_versions: Vec<String>,
 
@@ -35,6 +39,12 @@ pub struct Config {
     /// With a lobby: `https://<lobby>/v1/relays/heartbeat`.
     #[serde(default = "defaults::empty_string")]
     pub heartbeat_endpoint: String,
+
+    /// Seconds between regular heartbeats. A lobby's bans reach this relay
+    /// with the next heartbeat reply, so this is how long a banned player
+    /// can stay connected.
+    #[serde(default = "defaults::heartbeat_interval_secs")]
+    pub heartbeat_interval_secs: u64,
 
     /// Sent as `X-Relay-Token` with heartbeats. Empty uses `remote_whitelist_token`.
     #[serde(default = "defaults::empty_string")]
@@ -73,6 +83,21 @@ pub struct Config {
     /// How long a single session may live.
     #[serde(default = "defaults::max_session_secs")]
     pub max_session_secs: u64,
+}
+
+impl Config {
+    /// `banned_ips` parsed. A plain IP is a single-address range.
+    pub fn banned_ip_nets(&self) -> Result<Vec<ipnet::IpNet>, ConfigError> {
+        self.banned_ips.iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.parse::<ipnet::IpNet>()
+                    .or_else(|_| s.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
+                    .map_err(|_| ConfigError::Invalid(format!("banned_ips: `{s}` is not an IP or CIDR range")))
+            })
+            .collect()
+    }
 }
 
 pub fn load_config(path: &str) -> Result<Config, ConfigError> {
@@ -120,6 +145,14 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
     }
 
     config.auth_settings()?;
+    config.banned_ip_nets()?;
+
+    if !(1..=300).contains(&config.heartbeat_interval_secs) {
+        return Err(ConfigError::Invalid(format!(
+            "heartbeat_interval_secs ({}) must be 1..=300",
+            config.heartbeat_interval_secs
+        )));
+    }
 
     if config.traffic_interval_ms > 60_000 {
         return Err(ConfigError::Invalid(format!(
@@ -138,6 +171,7 @@ mod defaults {
     /// Today's behavior, so existing configs keep working.
     pub fn auth_modes() -> Vec<String> { vec!["app_id".to_string()] }
     pub fn empty_list() -> Vec<String> { vec![] }
+    pub fn heartbeat_interval_secs() -> u64 { 30 }
     pub fn allowed_versions() -> Vec<String> { vec![] }
     pub fn empty_string() -> String { "".to_string() }
 
@@ -160,6 +194,7 @@ mod tests {
         Config {
             udp_bind_address: defaults::udp_bind_address(),
             auth_modes: defaults::auth_modes(),
+            banned_ips: defaults::empty_list(),
             ticket_issuers: defaults::empty_list(),
             whitelist: defaults::whitelist(),
             allowed_versions: defaults::allowed_versions(),
@@ -167,6 +202,7 @@ mod tests {
             remote_whitelist_token: defaults::empty_string(),
             relay_id: defaults::empty_string(),
             heartbeat_endpoint: defaults::empty_string(),
+            heartbeat_interval_secs: defaults::heartbeat_interval_secs(),
             heartbeat_token: defaults::empty_string(),
             public_address: defaults::empty_string(),
             max_client_bytes_per_sec: defaults::max_client_bytes_per_sec(),
@@ -257,6 +293,18 @@ mod tests {
     fn issuers_without_ticket_mode_are_rejected() {
         let mut config = valid();
         config.ticket_issuers = vec!["lobby:k4.public.AAAA".into()];
+        assert!(validate(&config).is_err());
+    }
+
+    #[test]
+    fn banned_ips_accept_addresses_and_ranges() {
+        let mut config = valid();
+        config.banned_ips = vec!["203.0.113.7".into(), " 198.51.100.0/24 ".into(), "2001:db8::/32".into()];
+        let nets = config.banned_ip_nets().unwrap();
+        assert!(nets[0].contains(&"203.0.113.7".parse::<std::net::IpAddr>().unwrap()));
+        assert!(nets[1].contains(&"198.51.100.99".parse::<std::net::IpAddr>().unwrap()));
+
+        config.banned_ips = vec!["not-an-ip".into()];
         assert!(validate(&config).is_err());
     }
 

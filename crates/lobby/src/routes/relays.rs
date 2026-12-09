@@ -1,13 +1,14 @@
 use std::time::Instant;
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::HeaderMap;
 use axum::Json;
+use serde::Serialize;
 use tracing::debug;
 
 use crate::error::{ApiError, ApiResult};
 use crate::relays::Heartbeat;
-use crate::state::AppState;
+use crate::state::{unix_now, AppState};
 
 const MAX_RELAY_ID_LEN: usize = 64;
 
@@ -16,11 +17,27 @@ fn same_secret(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Player bans the relay should apply: it kicks matching players and
+/// refuses their tickets for a while.
+#[derive(Serialize)]
+pub struct HeartbeatReply {
+    revoked: Vec<Revocation>,
+}
+
+#[derive(Serialize)]
+pub struct Revocation {
+    player: String,
+    /// `null` = every app.
+    app: Option<String>,
+    /// Shown to the player after "Banned: ". Moderator reasons stay private.
+    reason: String,
+}
+
 pub async fn heartbeat(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(hb): Json<Heartbeat>,
-) -> ApiResult<StatusCode> {
+) -> ApiResult<Json<HeartbeatReply>> {
     let expected = &state.config.relay_token;
     let given = headers.get("x-relay-token").and_then(|v| v.to_str().ok()).unwrap_or("");
     if expected.is_empty() || !same_secret(given, expected) {
@@ -31,5 +48,16 @@ pub async fn heartbeat(
     }
     debug!("heartbeat from {}: {} players, {} rooms", hb.relay_id, hb.players, hb.room_list.len());
     state.relays.heartbeat(hb, Instant::now());
-    Ok(StatusCode::NO_CONTENT)
+
+    let now = unix_now();
+    let window = i64::try_from(state.config.revocation_window_secs).unwrap_or(i64::MAX);
+    let revoked = state.store.recent_player_bans(now.saturating_sub(window), now).await?
+        .into_iter()
+        .map(|ban| Revocation {
+            reason: crate::bans::player_message(&ban).trim_start_matches("You are banned").trim().to_string(),
+            player: ban.target,
+            app: ban.app,
+        })
+        .collect();
+    Ok(Json(HeartbeatReply { revoked }))
 }

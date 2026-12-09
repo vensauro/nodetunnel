@@ -227,6 +227,28 @@ impl NodeTunnelPeer {
         }
     }
 
+    /// Kicks peer [param peer_id] and refuses it in this room until the room
+    /// closes. The relay recognizes it by player ID when it connected with a
+    /// ticket, otherwise by IP address. Only the host can call this.
+    #[func]
+    fn ban_peer(&mut self, peer_id: i32) -> Error {
+        if !self.is_server() {
+            godot_error!("[NodeTunnel] Only the host can ban a peer");
+            return Error::from(Error::ERR_UNAUTHORIZED);
+        }
+        if peer_id == 1 {
+            return Error::from(Error::ERR_INVALID_PARAMETER);
+        }
+
+        match self.relay_client.ban_peer(peer_id) {
+            Ok(_) => Error::OK,
+            Err(e) => {
+                godot_error!("[NodeTunnel] Failed to ban peer {}: {}", peer_id, e);
+                Error::from(Error::ERR_CANT_CREATE)
+            }
+        }
+    }
+
     // The relay drops any packet holding a string over MAX_STRING_LEN, so reject it here
     // instead of letting the send look like it worked.
     fn fits(field: &str, value: &str) -> bool {

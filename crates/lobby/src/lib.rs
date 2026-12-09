@@ -7,15 +7,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::DefaultBodyLimit;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Router;
 use tracing::{info, warn};
 
 pub mod apps;
+pub mod bans;
 pub mod config;
 pub mod device;
 pub mod error;
 pub mod limiter;
+pub mod policy;
 pub mod relays;
 pub mod routes;
 pub mod state;
@@ -38,6 +40,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/rooms", get(routes::rooms::list).post(routes::rooms::create))
         .route("/v1/rooms/{code}/join", post(routes::rooms::join))
         .route("/v1/relays/heartbeat", post(routes::relays::heartbeat))
+        .route("/v1/admin/apps/{app}/policy", get(routes::admin::get_policy).put(routes::admin::put_policy).delete(routes::admin::delete_policy))
+        .route("/v1/admin/bans", get(routes::admin::list_bans).post(routes::admin::create_ban))
+        .route("/v1/admin/bans/{id}", delete(routes::admin::lift_ban))
+        .route("/v1/admin/audit", get(routes::admin::audit))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }
@@ -49,6 +55,9 @@ pub async fn build_state(config: Config) -> Result<AppState, Box<dyn std::error:
 
 pub async fn run(config: Config, shutdown: impl Future<Output = ()> + Send + 'static) -> Result<(), Box<dyn std::error::Error>> {
     let addr = config.bind_address.clone();
+    if config.admin_token.is_empty() {
+        info!("ADMIN_TOKEN is empty: the admin API (policies, bans) is off");
+    }
     if config.relay_token.is_empty() {
         warn!("RELAY_TOKEN is empty: relay heartbeats are refused, so only RELAYS from config are used");
     }
@@ -70,6 +79,7 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()> + Send + 'st
             cleanup_state.logins_per_ip.prune(now);
             cleanup_state.new_devices_per_ip.prune(now);
             cleanup_state.tickets_per_player.prune(now);
+            cleanup_state.rooms_per_player.prune(now);
             if let Err(e) = cleanup_state.store.prune_sessions(unix_now()).await {
                 warn!("pruning sessions failed: {e}");
             }

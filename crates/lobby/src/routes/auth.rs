@@ -25,11 +25,17 @@ pub struct ChallengeResponse {
 
 pub async fn device_challenge(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    ext: Extensions,
     Json(req): Json<ChallengeRequest>,
 ) -> ApiResult<Json<ChallengeResponse>> {
     if !state.apps.allows(&req.app).await {
         return Err(ApiError::Forbidden("Unknown app".into()));
     }
+    if !state.policy_for(&req.app).await?.accepts_provider(device::PROVIDER) {
+        return Err(ApiError::Forbidden("This game does not allow anonymous login".into()));
+    }
+    state.check_ip(&req.app, state.client_ip(&headers, &ext)).await?;
     Ok(Json(ChallengeResponse {
         challenge: state.challenges.issue(&req.app, unix_now()),
         expires_in: CHALLENGE_TTL_SECS,
@@ -60,7 +66,8 @@ pub async fn device_login(
     ext: Extensions,
     Json(req): Json<DeviceLogin>,
 ) -> ApiResult<Json<LoginResponse>> {
-    let ip = state.client_ip(&headers, &ext).to_string();
+    let client_ip = state.client_ip(&headers, &ext);
+    let ip = client_ip.to_string();
     let now = Instant::now();
     if !state.logins_per_ip.hit(&ip, now) {
         return Err(ApiError::TooManyRequests);
@@ -68,11 +75,18 @@ pub async fn device_login(
     if !state.apps.allows(&req.app).await {
         return Err(ApiError::Forbidden("Unknown app".into()));
     }
+    if !state.policy_for(&req.app).await?.accepts_provider(device::PROVIDER) {
+        return Err(ApiError::Forbidden("This game does not allow anonymous login".into()));
+    }
+    state.check_ip(&req.app, client_ip).await?;
 
     let unix = unix_now();
     let (device_id, public_key) = state.challenges
         .verify_login(&req.app, &req.challenge, &req.public_key, &req.signature, unix)
         .map_err(|e| ApiError::Unauthorized(e.message().into()))?;
+
+    let player_id = format!("{}:{device_id}", device::PROVIDER);
+    state.check_player(&player_id, &req.app).await?;
 
     // Making identities is free for the client, so new ones are limited per IP.
     if !state.store.device_exists(&device_id).await? {
@@ -86,7 +100,7 @@ pub async fn device_login(
     let token = new_session_token();
     let ttl = state.config.session_ttl_secs;
     let session = Session {
-        player_id: format!("{}:{device_id}", device::PROVIDER),
+        player_id,
         app: req.app,
         trust: Trust::Anonymous.as_str().into(),
     };

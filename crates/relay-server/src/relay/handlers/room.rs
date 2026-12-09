@@ -3,7 +3,7 @@ use nodetunnel_protocol::packet::{Packet, RoomInfo};
 use crate::relay::apps::Apps;
 use crate::relay::clients::{ClientState, Clients};
 use nodetunnel_protocol::serialize::MIN_ROOM_INFO_BYTES;
-use crate::relay::rooms::Room;
+use crate::relay::rooms::{BanKey, Room};
 use crate::udp::common::{TrafficClass, TransferChannel};
 use crate::udp::paper_interface::PaperInterface;
 
@@ -49,7 +49,7 @@ impl<'a> RoomHandler<'a> {
         }
     }
 
-    pub async fn create_room(&mut self, sender_id: u64, app_id: u64, is_public: bool, metadata: &str) {
+    pub async fn create_room(&mut self, sender_id: u64, app_id: u64, is_public: bool, metadata: &str, max_players: Option<u32>) {
         let Some(app) = self.apps.get_mut(app_id) else {
             warn!("attempted to create a room for a missing app: {}", app_id);
             return;
@@ -61,6 +61,7 @@ impl<'a> RoomHandler<'a> {
         };
 
         let room = app.rooms.create(sender_id, is_public, metadata.to_string());
+        room.max_players = max_players;
         let join_code = room.join_code.clone();
         let peer_id = room.add_peer(sender_id);
 
@@ -123,9 +124,10 @@ impl<'a> RoomHandler<'a> {
         }
     }
 
-    /// Forwards a join request to the room's host.
+    /// Forwards a join request to the room's host, unless the joiner is
+    /// banned from the room or it is full.
     /// Returns `false` when no room has that join code.
-    pub(crate) async fn recv_join_req(&mut self, sender_id: u64, app_id: u64, room_id: &str, metadata: &str) -> bool {
+    pub(crate) async fn recv_join_req(&mut self, sender_id: u64, app_id: u64, room_id: &str, metadata: &str, joiner: &[BanKey]) -> bool {
         let host_id = {
             let Some(app) = self.apps.get_mut(app_id) else {
                 warn!("attempted to handle join request for a missing app: {}", app_id);
@@ -136,6 +138,15 @@ impl<'a> RoomHandler<'a> {
                 self.send_err(sender_id, "Room not found").await;
                 return false;
             };
+
+            if room.is_banned(joiner) {
+                self.send_err(sender_id, "You are banned from this room").await;
+                return true;
+            }
+            if room.is_full() {
+                self.send_err(sender_id, "Room is full").await;
+                return true;
+            }
 
             room.get_host()
         };
@@ -164,6 +175,11 @@ impl<'a> RoomHandler<'a> {
                     self.send_err(target_id, "Room not found").await;
                     return;
                 };
+                // It may have filled up while the host was deciding.
+                if room.is_full() {
+                    self.send_err(target_id, "Room is full").await;
+                    return;
+                }
 
                 let peer_id = room.add_peer(target_id);
                 let host_id = room.get_host();

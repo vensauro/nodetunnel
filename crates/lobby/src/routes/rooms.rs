@@ -3,10 +3,11 @@ use std::time::{Duration, Instant};
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::Json;
-use nodetunnel_ticket::{RoomGrant, TicketRequest, Trust};
+use nodetunnel_ticket::{Limits, RoomGrant, TicketRequest, Trust};
 use serde::Serialize;
 
 use crate::error::{ApiError, ApiResult};
+use crate::policy::Rules;
 use crate::relays::{PublicRoom, Target};
 use crate::state::AppState;
 use crate::store::Session;
@@ -33,12 +34,30 @@ pub struct Admission {
     expires_in: u64,
 }
 
+/// The session's rules, after checking the player is not banned. The session
+/// may predate a ban, so this runs on every ticket.
+async fn rules(state: &AppState, session: &Session) -> ApiResult<(Trust, Rules)> {
+    state.check_player(&session.player_id, &session.app).await?;
+    let trust = Trust::parse(&session.trust).unwrap_or(Trust::Anonymous);
+    Ok((trust, state.policy_for(&session.app).await?.rules_for(trust)))
+}
+
 /// A ticket to host a new room on the least loaded relay.
 pub async fn create(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Admission>> {
     let session = state.session(&headers).await?;
+    let (trust, rules) = rules(&state, &session).await?;
+    if !rules.may_host() {
+        return Err(ApiError::Forbidden("You can't host rooms in this game".into()));
+    }
     let target = state.relays.pick(Instant::now())
         .ok_or_else(|| ApiError::Unavailable("No relay is available right now".into()))?;
-    admit(&state, &session, target, RoomGrant::Create)
+    if let Some(limit) = rules.rooms_per_hour {
+        let key = format!("{}|{}", session.app, session.player_id);
+        if !state.rooms_per_player.hit_with_limit(&key, limit, Instant::now()) {
+            return Err(ApiError::TooManyRequests);
+        }
+    }
+    admit(&state, &session, trust, target, RoomGrant::Create, rules.host_limits())
 }
 
 /// A ticket to join room `code`, on the relay that hosts it.
@@ -48,12 +67,16 @@ pub async fn join(State(state): State<AppState>, headers: HeaderMap, Path(code):
     if code.is_empty() || code.len() > MAX_CODE_LEN || !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err(ApiError::BadRequest("Invalid room code".into()));
     }
+    let (trust, rules) = rules(&state, &session).await?;
+    if !rules.may_join() {
+        return Err(ApiError::Forbidden("You can't join rooms in this game".into()));
+    }
     let target = state.relays.find_room(&session.app, &code, Instant::now())
         .ok_or_else(|| ApiError::NotFound("Room not found".into()))?;
-    admit(&state, &session, target, RoomGrant::Join(code))
+    admit(&state, &session, trust, target, RoomGrant::Join(code), rules.join_limits())
 }
 
-fn admit(state: &AppState, session: &Session, target: Target, room: RoomGrant) -> ApiResult<Json<Admission>> {
+fn admit(state: &AppState, session: &Session, trust: Trust, target: Target, room: RoomGrant, limits: Limits) -> ApiResult<Json<Admission>> {
     if !state.tickets_per_player.hit(&session.player_id, Instant::now()) {
         return Err(ApiError::TooManyRequests);
     }
@@ -63,7 +86,8 @@ fn admit(state: &AppState, session: &Session, target: Target, room: RoomGrant) -
         player: session.player_id.clone(),
         app: session.app.clone(),
         room,
-        trust: Trust::parse(&session.trust).unwrap_or(Trust::Anonymous),
+        trust,
+        limits,
         ttl: Duration::from_secs(ttl),
     }).map_err(|e| ApiError::Internal(format!("signing a ticket: {e}")))?;
 

@@ -10,6 +10,8 @@ use nodetunnel_ticket::SigningKey;
 use sha2::{Digest, Sha256};
 
 use crate::apps::AppCheck;
+use crate::bans::{find_ip_ban, player_message};
+use crate::policy::AppPolicy;
 use crate::config::Config;
 use crate::device::Challenges;
 use crate::error::{ApiError, ApiResult};
@@ -27,6 +29,9 @@ pub struct State {
     pub new_devices_per_ip: RateLimiter,
     pub logins_per_ip: RateLimiter,
     pub tickets_per_player: RateLimiter,
+    /// Host tickets per player per hour; the limit comes from the app policy.
+    pub rooms_per_player: RateLimiter,
+    pub default_policy: AppPolicy,
 }
 
 pub type AppState = Arc<State>;
@@ -34,6 +39,7 @@ pub type AppState = Arc<State>;
 impl State {
     pub fn new(config: Config, store: Store) -> Result<Self, String> {
         let signer = SigningKey::new(&config.issuer_name, &config.issuer_secret_key).map_err(|e| e.to_string())?;
+        let default_policy = config.parsed_default_policy()?;
         let relays = Relays::new(&config.relays, Duration::from_secs(config.relay_timeout_secs))?;
         let challenge_secret = if config.challenge_secret.is_empty() {
             rand::random::<[u8; 32]>().to_vec()
@@ -53,6 +59,8 @@ impl State {
             new_devices_per_ip: RateLimiter::new(config.new_devices_per_ip_per_hour, Duration::from_secs(3600)),
             logins_per_ip: RateLimiter::new(config.logins_per_ip_per_minute, Duration::from_secs(60)),
             tickets_per_player: RateLimiter::new(config.tickets_per_player_per_minute, Duration::from_secs(60)),
+            rooms_per_player: RateLimiter::new(u32::MAX, Duration::from_secs(3600)),
+            default_policy,
             store,
             config,
         })
@@ -71,6 +79,32 @@ impl State {
         }
         ext.get::<ConnectInfo<SocketAddr>>()
             .map_or(IpAddr::from([0, 0, 0, 0]), |ConnectInfo(addr)| addr.ip())
+    }
+
+    /// The app's policy, or the lobby default.
+    pub async fn policy_for(&self, app: &str) -> ApiResult<AppPolicy> {
+        match self.store.policy(app).await? {
+            Some(json) => serde_json::from_str(&json)
+                .map_err(|e| ApiError::Internal(format!("stored policy for {app} is invalid: {e}"))),
+            None => Ok(self.default_policy.clone()),
+        }
+    }
+
+    /// Refuses banned IPs (app or global).
+    pub async fn check_ip(&self, app: &str, ip: IpAddr) -> ApiResult<()> {
+        let bans = self.store.ip_bans(app, unix_now()).await?;
+        match find_ip_ban(&bans, ip) {
+            Some(ban) => Err(ApiError::Forbidden(player_message(ban))),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuses banned players (app or global).
+    pub async fn check_player(&self, player: &str, app: &str) -> ApiResult<()> {
+        match self.store.player_ban(player, app, unix_now()).await? {
+            Some(ban) => Err(ApiError::Forbidden(player_message(&ban))),
+            None => Ok(()),
+        }
     }
 
     /// The session behind `Authorization: Bearer <token>`.

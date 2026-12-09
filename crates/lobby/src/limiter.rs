@@ -18,12 +18,17 @@ impl RateLimiter {
 
     /// Counts one event for `key`. Returns `false` if it is over the limit.
     pub fn hit(&self, key: &str, now: Instant) -> bool {
+        self.hit_with_limit(key, self.limit, now)
+    }
+
+    /// Like `hit`, with a limit for this key instead of the default.
+    pub fn hit_with_limit(&self, key: &str, limit: u32, now: Instant) -> bool {
         let mut windows = self.windows.lock().expect("limiter lock");
         let entry = windows.entry(key.to_string()).or_insert((now, 0));
         if now.duration_since(entry.0) >= self.window {
             *entry = (now, 0);
         }
-        if entry.1 >= self.limit {
+        if entry.1 >= limit {
             return false;
         }
         entry.1 += 1;
