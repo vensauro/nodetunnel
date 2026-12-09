@@ -16,3 +16,4 @@ pub const PEER_JOIN_ATTEMPT: u8 = 14;
 pub const LEAVE: u8 = 15;
 pub const KICK_PEER: u8 = 16;
 pub const AUTHENTICATE_TICKET: u8 = 17;
+pub const BAN_PEER: u8 = 18;

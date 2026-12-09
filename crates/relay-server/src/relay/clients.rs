@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use nodetunnel_ticket::{RoomGrant, Trust};
+use nodetunnel_ticket::{Limits, RoomGrant, Trust};
 
 /// An enum to store different states that a client can be in.
 /// Defaults to `Connected`
@@ -22,6 +22,8 @@ pub struct Client {
     pub player: Option<Player>,
     /// Rooms this client may create or join. `Any` without a ticket.
     pub room_grant: RoomGrant,
+    /// Limits from the ticket. Empty without a ticket.
+    pub limits: Limits,
 }
 
 #[derive(Clone, Debug)]

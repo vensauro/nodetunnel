@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 const RELAY_TOKEN: &str = "relay-secret";
+const ADMIN_TOKEN: &str = "admin-secret";
 
 fn config(secret: String) -> Config {
     Config {
@@ -34,6 +35,9 @@ fn config(secret: String) -> Config {
         ticket_ttl_secs: 60,
         session_ttl_secs: 3600,
         challenge_secret: String::new(),
+        admin_token: ADMIN_TOKEN.into(),
+        default_policy: String::new(),
+        revocation_window_secs: 6 * 3600,
         trust_proxy: false,
         new_devices_per_ip_per_hour: 3,
         logins_per_ip_per_minute: 100,
@@ -80,12 +84,39 @@ impl Lobby {
     }
 
     async fn heartbeat(&self, token: &str, body: Value) -> StatusCode {
+        self.heartbeat_reply(token, body).await.0
+    }
+
+    async fn heartbeat_reply(&self, token: &str, body: Value) -> (StatusCode, Value) {
         let req = Request::post("/v1/relays/heartbeat")
             .header("content-type", "application/json")
             .header("x-relay-token", token)
             .body(Body::from(body.to_string()))
             .unwrap();
-        self.app.clone().oneshot(req).await.unwrap().status()
+        let res = self.app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn admin(&self, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(uri)
+            .header("content-type", "application/json")
+            .header("x-admin-token", ADMIN_TOKEN);
+        if body.is_null() {
+            req = req.header("content-length", "0");
+        }
+        let body = if body.is_null() { Body::empty() } else { Body::from(body.to_string()) };
+        let res = self.app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn session(&self, kp: &KeyPair) -> (String, String) {
+        let (status, login) = self.login(kp, "game").await;
+        assert_eq!(status, StatusCode::OK, "{login}");
+        (login["session"].as_str().unwrap().into(), login["player_id"].as_str().unwrap().into())
     }
 
     /// Logs in a device and returns (session, player_id).
@@ -129,7 +160,7 @@ async fn device_login_create_and_join() {
     let (status, _) = lobby.call("POST", "/v1/rooms", Some(&host_session), Value::Null).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
-    assert_eq!(lobby.heartbeat(RELAY_TOKEN, relay_heartbeat(json!([]))).await, StatusCode::NO_CONTENT);
+    assert_eq!(lobby.heartbeat(RELAY_TOKEN, relay_heartbeat(json!([]))).await, StatusCode::OK);
 
     let (status, created) = lobby.call("POST", "/v1/rooms", Some(&host_session), Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{created}");
@@ -220,4 +251,112 @@ async fn ticket_requests_are_rate_limited_per_player() {
         assert_eq!(lobby.call("POST", "/v1/rooms", Some(session), Value::Null).await.0, StatusCode::OK);
     }
     assert_eq!(lobby.call("POST", "/v1/rooms", Some(session), Value::Null).await.0, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn app_policy_shapes_tickets() {
+    let lobby = lobby().await;
+    lobby.heartbeat(RELAY_TOKEN, relay_heartbeat(json!([{ "code": "ROOM01", "app": "game", "public": true, "players": 1 }]))).await;
+    let (session, _) = lobby.session(&KeyPair::from_seed(Seed::generate())).await;
+
+    let (status, _) = lobby.admin("PUT", "/v1/admin/apps/game/policy", json!({
+        "actor": "dev@example.com",
+        "policy": {
+            "default": { "max_room_size": 8, "bandwidth_bytes_per_sec": 65536 },
+            "trust": { "anonymous": { "can_host_public": false, "bandwidth_bytes_per_sec": 32768, "rooms_per_hour": 1 } }
+        }
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_, created) = lobby.call("POST", "/v1/rooms", Some(&session), Value::Null).await;
+    let ticket = (lobby.verifier_for)("relay-1").verify(created["ticket"].as_str().unwrap().as_bytes()).unwrap();
+    assert_eq!(ticket.limits.max_room_size, Some(8));
+    assert_eq!(ticket.limits.bandwidth_bytes_per_sec, Some(32768));
+    assert_eq!(ticket.limits.can_host_public, Some(false));
+
+    let (status, _) = lobby.call("POST", "/v1/rooms", Some(&session), Value::Null).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "rooms_per_hour = 1");
+
+    let (_, joined) = lobby.call("POST", "/v1/rooms/ROOM01/join", Some(&session), Value::Null).await;
+    let ticket = (lobby.verifier_for)("relay-1").verify(joined["ticket"].as_str().unwrap().as_bytes()).unwrap();
+    assert_eq!(ticket.limits.bandwidth_bytes_per_sec, Some(32768));
+    assert_eq!(ticket.limits.max_room_size, None);
+
+    // No hosting at all, then no anonymous logins.
+    lobby.admin("PUT", "/v1/admin/apps/game/policy", json!({ "actor": "dev", "policy": { "default": { "can_host": false } } })).await;
+    assert_eq!(lobby.call("POST", "/v1/rooms", Some(&session), Value::Null).await.0, StatusCode::FORBIDDEN);
+    lobby.admin("PUT", "/v1/admin/apps/game/policy", json!({ "actor": "dev", "policy": { "providers": ["steam"] } })).await;
+    assert_eq!(lobby.login(&KeyPair::from_seed(Seed::generate()), "game").await.0, StatusCode::FORBIDDEN);
+
+    // Bad policies are refused; the audit log saw the three changes.
+    let (status, _) = lobby.admin("PUT", "/v1/admin/apps/game/policy", json!({ "actor": "dev", "policy": { "trust": { "vip": {} } } })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, log) = lobby.admin("GET", "/v1/admin/audit?app=game", Value::Null).await;
+    assert_eq!(log.as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn player_bans_block_logins_and_tickets_and_reach_relays() {
+    let lobby = lobby().await;
+    lobby.heartbeat(RELAY_TOKEN, relay_heartbeat(json!([]))).await;
+    let cheater = KeyPair::from_seed(Seed::generate());
+    let (session, player) = lobby.session(&cheater).await;
+    let (other_session, _) = lobby.session(&KeyPair::from_seed(Seed::generate())).await;
+
+    let (status, ban) = lobby.admin("POST", "/v1/admin/bans", json!({
+        "scope": "app", "app": "game", "target_kind": "player", "target": player,
+        "reason": "aimbot", "author": "mod@example.com"
+    })).await;
+    assert_eq!(status, StatusCode::CREATED, "{ban}");
+
+    // The existing session ended, a new login is refused, others are fine.
+    assert_eq!(lobby.call("POST", "/v1/rooms", Some(&session), Value::Null).await.0, StatusCode::UNAUTHORIZED);
+    let (status, body) = lobby.login(&cheater, "game").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "You are banned", "the moderator's reason stays private");
+    assert_eq!(lobby.call("POST", "/v1/rooms", Some(&other_session), Value::Null).await.0, StatusCode::OK);
+
+    // Relays hear about it in the heartbeat reply.
+    let (_, reply) = lobby.heartbeat_reply(RELAY_TOKEN, relay_heartbeat(json!([]))).await;
+    assert_eq!(reply["revoked"], json!([{ "player": player, "app": "game", "reason": "" }]));
+
+    // Lifting it lets the player back in and stops the revocation.
+    let id = ban["id"].as_i64().unwrap();
+    assert_eq!(lobby.admin("DELETE", &format!("/v1/admin/bans/{id}?actor=mod"), Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(lobby.login(&cheater, "game").await.0, StatusCode::OK);
+    let (_, reply) = lobby.heartbeat_reply(RELAY_TOKEN, relay_heartbeat(json!([]))).await;
+    assert_eq!(reply["revoked"], json!([]));
+    assert_eq!(lobby.admin("DELETE", &format!("/v1/admin/bans/{id}?actor=mod"), Value::Null).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn ip_bans_and_temporary_bans() {
+    let lobby = lobby().await;
+    // Test requests have no socket address, so they come from 0.0.0.0.
+    let (status, _) = lobby.admin("POST", "/v1/admin/bans", json!({
+        "scope": "global", "target_kind": "ip", "target": "0.0.0.0/8",
+        "reason": "abuse wave", "author": "ops", "expires_in_secs": 3600
+    })).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = lobby.login(&KeyPair::from_seed(Seed::generate()), "game").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body["error"].as_str().unwrap().starts_with("You are banned until "), "{body}");
+
+    let (_, bans) = lobby.admin("GET", "/v1/admin/bans?app=game", Value::Null).await;
+    assert_eq!(bans.as_array().unwrap().len(), 1, "global bans show up under every app");
+}
+
+#[tokio::test]
+async fn admin_api_needs_its_token() {
+    let lobby = lobby().await;
+    let req = Request::get("/v1/admin/bans").header("x-admin-token", "wrong").body(Body::empty()).unwrap();
+    assert_eq!(lobby.app.clone().oneshot(req).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+    let off = lobby_with(|c| c.admin_token = String::new()).await;
+    assert_eq!(off.admin("GET", "/v1/admin/bans", Value::Null).await.0, StatusCode::NOT_FOUND);
+
+    let (status, _) = lobby.admin("POST", "/v1/admin/bans", json!({
+        "scope": "global", "target_kind": "player", "target": "no-provider", "reason": "x", "author": "y"
+    })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

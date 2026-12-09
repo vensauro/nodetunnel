@@ -28,6 +28,8 @@ pub enum Packet {
     Error { error_code: i32, error_message: String },
     Leave,
     KickPeer { peer_id: i32 },
+    /// Kick, and refuse this player in this room until it closes. Host only.
+    BanPeer { peer_id: i32 },
 }
 
 impl Packet {
@@ -39,7 +41,7 @@ impl Packet {
 
         match packet_id {
             AUTHENTICATE | AUTHENTICATE_TICKET | CREATE_ROOM | JOIN_ROOM | GAME_DATA | REQ_ROOMS
-            | UPDATE_ROOM | JOIN_RES | LEAVE | KICK_PEER => Self::from_bytes(bytes),
+            | UPDATE_ROOM | JOIN_RES | LEAVE | KICK_PEER | BAN_PEER => Self::from_bytes(bytes),
 
             CLIENT_AUTHENTICATED | CONNECTED_TO_ROOM | PEER_JOINED | PEER_LEFT
             | FORCE_DISCONNECT | ERROR_PACKET | GET_ROOMS | PEER_JOIN_ATTEMPT => {
@@ -62,7 +64,7 @@ impl Packet {
             | GAME_DATA => Self::from_bytes(bytes),
 
             AUTHENTICATE | AUTHENTICATE_TICKET | CREATE_ROOM | JOIN_ROOM | REQ_ROOMS | UPDATE_ROOM
-            | JOIN_RES | LEAVE | KICK_PEER => Err(ProtocolError::UnexpectedDirection(packet_id)),
+            | JOIN_RES | LEAVE | KICK_PEER | BAN_PEER => Err(ProtocolError::UnexpectedDirection(packet_id)),
 
             _ => Err(ProtocolError::UnknownPacketType(packet_id)),
         }
@@ -173,6 +175,11 @@ impl Packet {
                 Packet::KickPeer { peer_id }
             }
 
+            BAN_PEER => {
+                let (peer_id, _) = read_i32(rest)?;
+                Packet::BanPeer { peer_id }
+            }
+
             _ => return Err(ProtocolError::UnknownPacketType(packet_id))
         })
     }
@@ -277,6 +284,11 @@ impl Packet {
                 buf.push(KICK_PEER);
                 push_i32(&mut buf, *peer_id);
             }
+
+            Packet::BanPeer { peer_id } => {
+                buf.push(BAN_PEER);
+                push_i32(&mut buf, *peer_id);
+            }
         }
 
         buf
@@ -306,6 +318,13 @@ mod tests {
         };
         assert_eq!(version, "1.0");
         assert_eq!(got, ticket);
+    }
+
+    #[test]
+    fn ban_peer_is_client_to_server() {
+        let bytes = Packet::BanPeer { peer_id: 3 }.to_bytes();
+        assert!(matches!(Packet::from_client_bytes(&bytes), Ok(Packet::BanPeer { peer_id: 3 })));
+        assert!(matches!(Packet::from_server_bytes(&bytes), Err(ProtocolError::UnexpectedDirection(_))));
     }
 
     #[test]

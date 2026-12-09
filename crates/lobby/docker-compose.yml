@@ -3,6 +3,7 @@
 #   RELAY_TOKEN                            any long random string
 #   PUBLIC_HOST                            the host players reach the relay at
 #   APPS                                   your app IDs
+#   ADMIN_TOKEN                            optional, enables the admin API
 services:
   lobby:
     image: ghcr.io/vensauro/nodetunnel-lobby:latest
@@ -18,6 +19,8 @@ services:
       - ISSUER_SECRET_KEY=${ISSUER_SECRET_KEY}
       - APPS=${APPS}
       - RELAY_TOKEN=${RELAY_TOKEN}
+      - ADMIN_TOKEN=${ADMIN_TOKEN:-}
+      - DEFAULT_POLICY=${DEFAULT_POLICY:-}
       - TRUST_PROXY=${TRUST_PROXY:-false}
 
   relay:

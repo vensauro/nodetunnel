@@ -13,7 +13,9 @@ use crate::relay::handlers::auth::{AuthHandler, AuthState};
 use crate::relay::replay::ReplayCache;
 use crate::relay::handlers::disconnect::DisconnectHandler;
 use crate::relay::handlers::game_data::GameDataHandler;
+use crate::relay::handlers::joiner_keys;
 use crate::relay::handlers::room::RoomHandler;
+use crate::relay::revocations::{HeartbeatReply, Revocation, Revocations};
 use crate::relay::join_limiter::JoinLimiter;
 use crate::relay::whitelist::{RemoteResult, Whitelist};
 use crate::udp::common::{TransferChannel, ServerEvent};
@@ -25,6 +27,9 @@ pub struct RelayServer {
 
     auth: AuthState,
     whitelist_results: mpsc::UnboundedReceiver<RemoteResult>,
+    /// Bans the lobby sent back in heartbeat replies.
+    revocations_tx: mpsc::UnboundedSender<Vec<Revocation>>,
+    revocations_rx: mpsc::UnboundedReceiver<Vec<Revocation>>,
     join_limiter: JoinLimiter,
 
     /// Fingerprint of the rooms in the last heartbeat sent.
@@ -42,10 +47,15 @@ pub struct RelayServer {
 // Remote app checks run off the relay loop; this bounds how long a client waits.
 const WHITELIST_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// Sessions idle for longer than this are considered dead and removed.
 /// Clients send a keepalive every 5s, so this tolerates two lost keepalives.
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// "Banned" plus the reason, short enough for the client's string limit.
+pub(crate) fn ban_message(reason: &str) -> String {
+    let reason: String = reason.chars().take(48).collect();
+    if reason.is_empty() { "Banned".to_string() } else { format!("Banned: {reason}") }
+}
 
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -114,6 +124,11 @@ impl RelayServer {
         };
 
         let settings = config.auth_settings().expect("auth settings are checked when the config loads");
+        let banned_ips = config.banned_ip_nets().expect("banned_ips is checked when the config loads");
+        if !banned_ips.is_empty() {
+            info!("{} banned IP range(s)", banned_ips.len());
+        }
+        let (revocations_tx, revocations_rx) = mpsc::unbounded_channel();
         let modes = settings.modes;
         info!("auth modes: open={} app_id={} ticket={}", modes.open, modes.app_id, modes.ticket);
         if modes.open {
@@ -130,7 +145,15 @@ impl RelayServer {
         Self {
             udp: transport,
             http_client,
-            auth: AuthState { settings, whitelist, replay: ReplayCache::new() },
+            auth: AuthState {
+                settings,
+                whitelist,
+                replay: ReplayCache::new(),
+                banned_ips,
+                revoked: Revocations::new(),
+            },
+            revocations_tx,
+            revocations_rx,
             whitelist_results,
             join_limiter: JoinLimiter::new(),
             last_rooms_sent: None,
@@ -148,7 +171,7 @@ impl RelayServer {
         let mut cleanup = tokio::time::interval(Duration::from_secs(2));
         // TODO: remove magic numbers
         let mut resend  = tokio::time::interval(Duration::from_millis(50));
-        let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(self.config.heartbeat_interval_secs));
         let mut room_check = tokio::time::interval(ROOM_CHANGE_CHECK);
         room_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -175,8 +198,13 @@ impl RelayServer {
                     ).complete_remote_check(&result).await;
                 }
 
+                Some(revoked) = self.revocations_rx.recv() => {
+                    self.apply_revocations(revoked).await;
+                }
+
                 _ = cleanup.tick() => {
                     self.join_limiter.prune(Instant::now());
+                    self.auth.revoked.prune(Instant::now());
                     self.auth.replay.prune(unix_now());
                     // TODO: remove magic numbers
                     for (client_id, reason) in self.udp.connection_manager.expired_sessions(SESSION_IDLE_TIMEOUT) {
@@ -263,11 +291,18 @@ impl RelayServer {
         // change that is still in flight or lost.
         self.heartbeat_delivered.store(false, Ordering::Relaxed);
         let delivered_flag = self.heartbeat_delivered.clone();
+        let revocations = self.revocations_tx.clone();
 
         tokio::spawn(async move {
             let delivered = match request.send().await {
                 Ok(res) if res.status().is_success() => {
                     debug!("heartbeat sent");
+                    // A lobby replies with bans to apply; other endpoints may not.
+                    if let Ok(reply) = res.json::<HeartbeatReply>().await {
+                        if !reply.revoked.is_empty() {
+                            let _ = revocations.send(reply.revoked);
+                        }
+                    }
                     true
                 }
                 Ok(res) => {
@@ -281,6 +316,36 @@ impl RelayServer {
             };
             delivered_flag.store(delivered, Ordering::Relaxed);
         });
+    }
+
+    /// Remembers lobby bans and kicks the matching players.
+    async fn apply_revocations(&mut self, revoked: Vec<Revocation>) {
+        let now = Instant::now();
+        let mut to_kick: Vec<(u64, String)> = Vec::new();
+
+        for id in self.clients.ids() {
+            let Some(client) = self.clients.get(id) else { continue };
+            let Some(player) = &client.player else { continue };
+            let app_id = match client.state {
+                ClientState::Authenticated { app_id } | ClientState::InRoom { app_id, .. } => app_id,
+                ClientState::Connected => continue,
+            };
+            let Some(app) = self.apps.get(app_id) else { continue };
+            if let Some(r) = revoked.iter().find(|r| r.matches(&player.id, &app.token)) {
+                to_kick.push((id, ban_message(&r.reason)));
+            }
+        }
+
+        for r in revoked {
+            info!("lobby banned {} ({})", r.player, r.app.as_deref().unwrap_or("all apps"));
+            self.auth.revoked.add(r, now);
+        }
+
+        let mut dh = DisconnectHandler::new(&mut self.udp, &mut self.clients, &mut self.apps);
+        for (id, msg) in to_kick {
+            info!("kicking banned client {}", id);
+            dh.drop_client(id, &msg).await;
+        }
     }
 
     /// Handles an event from the UDP layer.
@@ -357,16 +422,22 @@ impl RelayServer {
 
     /// Delegates packets to various handlers when the client is authenticated, but not in a room.
     async fn handle_authenticated_packet(&mut self, from_client_id: u64, client_app_id: u64, packet: &Packet) {
-        let grant = self.clients.get(from_client_id).map(|c| c.room_grant.clone()).unwrap_or_default();
-        let allowed = match packet {
-            Packet::CreateRoom { .. } => grant.allows_create(),
-            Packet::ReqJoin { room_id, .. } => grant.allows_join(room_id),
-            _ => true,
+        let (grant, limits) = self.clients.get(from_client_id)
+            .map(|c| (c.room_grant.clone(), c.limits.clone()))
+            .unwrap_or_default();
+        let refusal = match packet {
+            Packet::CreateRoom { .. } if !grant.allows_create() => Some("Your ticket does not allow this room"),
+            Packet::CreateRoom { is_public, .. } if !limits.allows_hosting(*is_public) => Some(
+                if limits.can_host == Some(false) { "Your ticket does not allow hosting" }
+                else { "Your ticket does not allow public rooms" }
+            ),
+            Packet::ReqJoin { room_id, .. } if !grant.allows_join(room_id) => Some("Your ticket does not allow this room"),
+            _ => None,
         };
-        if !allowed {
+        if let Some(msg) = refusal {
             warn!("client {} tried a room action its ticket does not allow: {:?}", from_client_id, packet);
             RoomHandler::new(&mut self.udp, &mut self.apps, &mut self.clients)
-                .send_err(from_client_id, "Your ticket does not allow this room").await;
+                .send_err(from_client_id, msg).await;
             return;
         }
 
@@ -378,10 +449,11 @@ impl RelayServer {
 
         match packet {
             Packet::CreateRoom { is_public, metadata } =>
-                rh.create_room(from_client_id, client_app_id, *is_public, metadata).await,
+                rh.create_room(from_client_id, client_app_id, *is_public, metadata, limits.max_room_size).await,
             Packet::ReqJoin { room_id, metadata } => {
                 let now = Instant::now();
                 let ip = self.udp.connection_manager.get_by_id(&from_client_id).map(|s| s.addr.ip());
+                let joiner = joiner_keys(&self.clients, &mut self.udp, from_client_id);
                 let mut rh = RoomHandler::new(
                     &mut self.udp,
                     &mut self.apps,
@@ -394,7 +466,7 @@ impl RelayServer {
                     return;
                 }
 
-                let found = rh.recv_join_req(from_client_id, client_app_id, room_id, metadata).await;
+                let found = rh.recv_join_req(from_client_id, client_app_id, room_id, metadata, &joiner).await;
                 if let (false, Some(ip)) = (found, ip) {
                     self.join_limiter.record_failure(ip, now);
                 }
@@ -424,6 +496,13 @@ impl RelayServer {
                     &mut self.apps,
                     &mut self.clients,
                 ).recv_join_res(client_app_id, *target_id, client_room_id, allowed).await,
+            Packet::BanPeer { peer_id } => {
+                DisconnectHandler::new(
+                    &mut self.udp,
+                    &mut self.clients,
+                    &mut self.apps,
+                ).ban_peer(from_client_id, client_app_id, client_room_id, *peer_id).await;
+            }
             Packet::KickPeer { peer_id } => {
                 DisconnectHandler::new(
                     &mut self.udp,

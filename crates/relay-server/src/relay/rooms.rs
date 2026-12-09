@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use rand::{rng, Rng};
 use nodetunnel_protocol::packet::RoomInfo;
 
@@ -37,6 +38,14 @@ impl RoomIds {
     }
 }
 
+/// Who a room ban applies to: the player ID when the client has a ticket,
+/// otherwise its IP address.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum BanKey {
+    Player(String),
+    Ip(IpAddr),
+}
+
 #[derive(Debug)]
 pub struct Room {
     pub id: u64,
@@ -47,6 +56,10 @@ pub struct Room {
     client_to_godot: HashMap<u64, i32>,
     godot_to_client: HashMap<i32, u64>,
     next_godot_id: i32,
+    /// Players allowed in the room, host included. From the host's ticket.
+    pub max_players: Option<u32>,
+    /// Banned by the host until the room closes.
+    banned: HashSet<BanKey>,
 }
 
 impl Room {
@@ -60,6 +73,8 @@ impl Room {
             client_to_godot: HashMap::new(),
             godot_to_client: HashMap::new(),
             next_godot_id: 1,
+            max_players: None,
+            banned: HashSet::new(),
         }
     }
 
@@ -77,6 +92,18 @@ impl Room {
         self.next_godot_id += 1;
 
         godot_pid
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.max_players.is_some_and(|max| self.client_to_godot.len() >= max as usize)
+    }
+
+    pub fn ban(&mut self, key: BanKey) {
+        self.banned.insert(key);
+    }
+
+    pub fn is_banned(&self, keys: &[BanKey]) -> bool {
+        keys.iter().any(|k| self.banned.contains(k))
     }
 
     pub fn get_clients(&self) -> Vec<u64> {
@@ -170,5 +197,30 @@ impl Rooms {
         self.jc_to_id.remove(&r.join_code);
         self.join_codes.free(&r.join_code);
         Some(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rooms_fill_up_at_their_max() {
+        let mut room = Room::new(0, "ABC".into(), 1, true, String::new());
+        room.add_peer(1);
+        assert!(!room.is_full(), "no max means never full");
+        room.max_players = Some(2);
+        assert!(!room.is_full());
+        room.add_peer(2);
+        assert!(room.is_full());
+    }
+
+    #[test]
+    fn bans_match_any_key() {
+        let mut room = Room::new(0, "ABC".into(), 1, true, String::new());
+        let ip: IpAddr = "10.0.0.5".parse().unwrap();
+        room.ban(BanKey::Ip(ip));
+        assert!(room.is_banned(&[BanKey::Player("device:x".into()), BanKey::Ip(ip)]));
+        assert!(!room.is_banned(&[BanKey::Ip("10.0.0.6".parse().unwrap())]));
     }
 }

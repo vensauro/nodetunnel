@@ -200,6 +200,10 @@ impl RelayClient {
         self.send_packet(Packet::KickPeer { peer_id }, Channel::Reliable)
     }
 
+    pub fn ban_peer(&mut self, peer_id: i32) -> Result<(), RelayClientError> {
+        self.send_packet(Packet::BanPeer { peer_id }, Channel::Reliable)
+    }
+
     pub fn disconnect(&mut self) {
         if let Some(mut transport) = self.transport.take() {
             let _ = transport.send(Packet::Leave.to_bytes(), Channel::Unreliable);

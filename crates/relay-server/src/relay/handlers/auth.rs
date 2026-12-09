@@ -6,6 +6,8 @@ use nodetunnel_protocol::packet::Packet;
 use crate::relay::apps::Apps;
 use crate::relay::clients::{ClientState, Clients, Player};
 use crate::relay::replay::ReplayCache;
+use crate::relay::revocations::Revocations;
+use crate::relay::server::ban_message;
 use crate::relay::whitelist::{is_valid_app_id, Decision, RemoteResult, Whitelist};
 use crate::udp::common::{TrafficClass, TransferChannel};
 use crate::udp::paper_interface::PaperInterface;
@@ -26,6 +28,10 @@ pub struct AuthState {
     pub settings: AuthSettings,
     pub whitelist: Whitelist,
     pub replay: ReplayCache,
+    /// `BANNED_IPS`: refused before any other check.
+    pub banned_ips: Vec<ipnet::IpNet>,
+    /// Players the lobby banned, from heartbeat replies.
+    pub revoked: Revocations,
 }
 
 pub struct AuthHandler<'a> {
@@ -63,6 +69,13 @@ impl<'a> AuthHandler<'a> {
                 warn!("attempted to authenticate a missing client {}", sender_id);
                 return false;
             }
+        }
+
+        let ip = self.udp.connection_manager.get_by_id(&sender_id).map(|s| s.addr.ip());
+        if ip.is_some_and(|ip| self.auth.banned_ips.iter().any(|net| net.contains(&ip))) {
+            info!("rejecting {}: banned IP", sender_id);
+            self.reject(sender_id, "Banned").await;
+            return false;
         }
 
         if !self.is_version_allowed(version) {
@@ -137,6 +150,13 @@ impl<'a> AuthHandler<'a> {
             return;
         }
 
+        if let Some(r) = self.auth.revoked.find(&ticket.player, &ticket.app) {
+            let msg = ban_message(&r.reason);
+            info!("rejecting {}: {} is banned", sender_id, ticket.player);
+            self.reject(sender_id, &msg).await;
+            return;
+        }
+
         // Only after the other checks, so a client rejected for being over
         // the cap can retry with the same ticket.
         if !self.auth.replay.first_use(&ticket.id, ticket.expires_at) {
@@ -152,6 +172,10 @@ impl<'a> AuthHandler<'a> {
                 trust: ticket.trust,
             });
             client.room_grant = ticket.room.clone();
+            client.limits = ticket.limits.clone();
+        }
+        if let Some(rate) = ticket.limits.bandwidth_bytes_per_sec {
+            self.udp.connection_manager.set_client_rate(sender_id, rate);
         }
         info!(
             "client {} is {} ({:?}, issuer {})",

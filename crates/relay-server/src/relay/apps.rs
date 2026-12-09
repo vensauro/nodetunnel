@@ -44,6 +44,10 @@ impl Apps {
         self.by_id.values()
     }
 
+    pub fn get(&self, id: u64) -> Option<&App> {
+        self.by_id.get(&id)
+    }
+
     pub fn get_mut(&mut self, id: u64) -> Option<&mut App> {
         self.by_id.get_mut(&id)
     }

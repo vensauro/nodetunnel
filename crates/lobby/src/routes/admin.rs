@@ -1,0 +1,159 @@
+//! Admin API for policies and bans, for operators and the control plane.
+//! Authenticated with `X-Admin-Token`; disabled when `ADMIN_TOKEN` is empty.
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use serde::Deserialize;
+use serde_json::json;
+use tracing::info;
+
+use crate::apps::is_valid_app_id;
+use crate::bans::{Ban, NewBan};
+use crate::error::{ApiError, ApiResult};
+use crate::policy::AppPolicy;
+use crate::state::{unix_now, AppState};
+use crate::store::AuditEntry;
+
+const MAX_LIST: i64 = 500;
+
+fn same_secret(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn authorize(state: &AppState, headers: &HeaderMap) -> ApiResult<()> {
+    let expected = &state.config.admin_token;
+    if expected.is_empty() {
+        return Err(ApiError::NotFound("Admin API is disabled".into()));
+    }
+    let given = headers.get("x-admin-token").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if !same_secret(given, expected) {
+        return Err(ApiError::Unauthorized("Bad admin token".into()));
+    }
+    Ok(())
+}
+
+fn check_app(app: &str) -> ApiResult<()> {
+    if is_valid_app_id(app) { Ok(()) } else { Err(ApiError::BadRequest("Invalid app ID".into())) }
+}
+
+#[derive(Deserialize)]
+pub struct Actor {
+    /// Who made the change, for the audit log.
+    actor: String,
+}
+
+pub async fn get_policy(State(state): State<AppState>, headers: HeaderMap, Path(app): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+    authorize(&state, &headers)?;
+    check_app(&app)?;
+    let stored = state.store.policy(&app).await?;
+    let policy = state.policy_for(&app).await?;
+    Ok(Json(json!({ "app": app, "custom": stored.is_some(), "policy": policy })))
+}
+
+#[derive(Deserialize)]
+pub struct PutPolicy {
+    actor: String,
+    policy: serde_json::Value,
+}
+
+pub async fn put_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(app): Path<String>,
+    Json(req): Json<PutPolicy>,
+) -> ApiResult<Json<AppPolicy>> {
+    authorize(&state, &headers)?;
+    check_app(&app)?;
+    if req.actor.trim().is_empty() {
+        return Err(ApiError::BadRequest("actor is required".into()));
+    }
+    let policy: AppPolicy = serde_json::from_value(req.policy)
+        .map_err(|e| ApiError::BadRequest(format!("Invalid policy: {e}")))?;
+    policy.validate().map_err(|e| ApiError::BadRequest(format!("Invalid policy: {e}")))?;
+
+    let json = serde_json::to_string(&policy).map_err(|e| ApiError::Internal(e.to_string()))?;
+    let now = unix_now();
+    state.store.set_policy(&app, &json, &req.actor, now).await?;
+    state.store.audit(&req.actor, "policy.set", Some(&app), &serde_json::to_value(&policy).unwrap_or_default(), now).await?;
+    info!("{} set the policy of {app}", req.actor);
+    Ok(Json(policy))
+}
+
+pub async fn delete_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(app): Path<String>,
+    Query(actor): Query<Actor>,
+) -> ApiResult<StatusCode> {
+    authorize(&state, &headers)?;
+    check_app(&app)?;
+    if state.store.delete_policy(&app).await? {
+        state.store.audit(&actor.actor, "policy.reset", Some(&app), &json!({}), unix_now()).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct BanFilter {
+    app: Option<String>,
+    target: Option<String>,
+    /// Include lifted and expired bans.
+    #[serde(default)]
+    all: bool,
+    limit: Option<i64>,
+}
+
+pub async fn list_bans(State(state): State<AppState>, headers: HeaderMap, Query(f): Query<BanFilter>) -> ApiResult<Json<Vec<Ban>>> {
+    authorize(&state, &headers)?;
+    let limit = f.limit.unwrap_or(100).clamp(1, MAX_LIST);
+    Ok(Json(state.store.list_bans(f.app.as_deref(), f.target.as_deref(), !f.all, limit, unix_now()).await?))
+}
+
+pub async fn create_ban(State(state): State<AppState>, headers: HeaderMap, Json(ban): Json<NewBan>) -> ApiResult<(StatusCode, Json<Ban>)> {
+    authorize(&state, &headers)?;
+    ban.validate().map_err(ApiError::BadRequest)?;
+    let now = unix_now();
+    let id = state.store.create_ban(&ban, now).await?;
+
+    // Logins end now; relays kick connected players on their next heartbeat.
+    let ended = if ban.target_kind == "player" {
+        state.store.delete_sessions_of(ban.target.trim(), ban.app.as_deref()).await?
+    } else {
+        0
+    };
+
+    let created = state.store.ban(id).await?.ok_or_else(|| ApiError::Internal("ban vanished".into()))?;
+    state.store.audit(&ban.author, "ban.create", ban.app.as_deref(), &json!({ "ban": created, "sessions_ended": ended }), now).await?;
+    info!("{} banned {} {} ({}, ban #{id})", ban.author, ban.target_kind, created.target, ban.scope);
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+pub async fn lift_ban(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Query(actor): Query<Actor>,
+) -> ApiResult<StatusCode> {
+    authorize(&state, &headers)?;
+    let ban = state.store.ban(id).await?.ok_or_else(|| ApiError::NotFound("No such ban".into()))?;
+    let now = unix_now();
+    if !state.store.lift_ban(id, &actor.actor, now).await? {
+        return Err(ApiError::NotFound("Ban is not active".into()));
+    }
+    state.store.audit(&actor.actor, "ban.lift", ban.app.as_deref(), &json!({ "ban_id": id }), now).await?;
+    info!("{} lifted ban #{id}", actor.actor);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct AuditFilter {
+    app: Option<String>,
+    limit: Option<i64>,
+}
+
+pub async fn audit(State(state): State<AppState>, headers: HeaderMap, Query(f): Query<AuditFilter>) -> ApiResult<Json<Vec<AuditEntry>>> {
+    authorize(&state, &headers)?;
+    let limit = f.limit.unwrap_or(100).clamp(1, MAX_LIST);
+    Ok(Json(state.store.list_audit(f.app.as_deref(), limit).await?))
+}

@@ -121,6 +121,35 @@ impl RoomGrant {
     }
 }
 
+/// Per-player limits from the issuer's policy (the `lim` claim). A relay
+/// enforces them on top of its own config; they can only make things
+/// stricter. Absent fields mean "no extra limit".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    /// Egress to this player, bytes per second. Capped by the relay's own limit.
+    #[serde(rename = "bw", default, skip_serializing_if = "Option::is_none")]
+    pub bandwidth_bytes_per_sec: Option<u64>,
+    /// Players allowed in a room this player hosts, host included.
+    #[serde(rename = "room_size", default, skip_serializing_if = "Option::is_none")]
+    pub max_room_size: Option<u32>,
+    /// `false` forbids hosting.
+    #[serde(rename = "host", default, skip_serializing_if = "Option::is_none")]
+    pub can_host: Option<bool>,
+    /// `false` forbids hosting public (listed) rooms.
+    #[serde(rename = "host_public", default, skip_serializing_if = "Option::is_none")]
+    pub can_host_public: Option<bool>,
+}
+
+impl Limits {
+    pub fn is_empty(&self) -> bool {
+        *self == Limits::default()
+    }
+
+    pub fn allows_hosting(&self, public: bool) -> bool {
+        self.can_host != Some(false) && !(public && self.can_host_public == Some(false))
+    }
+}
+
 /// What an issuer puts in a ticket.
 #[derive(Debug, Clone)]
 pub struct TicketRequest {
@@ -131,6 +160,7 @@ pub struct TicketRequest {
     pub app: String,
     pub room: RoomGrant,
     pub trust: Trust,
+    pub limits: Limits,
     pub ttl: Duration,
 }
 
@@ -142,6 +172,7 @@ pub struct Ticket {
     pub app: String,
     pub room: RoomGrant,
     pub trust: Trust,
+    pub limits: Limits,
     /// Unique ticket ID. Relays reject a second use until `expires_at`.
     pub id: String,
     /// Unix seconds.
@@ -204,6 +235,10 @@ impl SigningKey {
         claims.add_additional("trust", req.trust.as_str()).map_err(sign_err)?;
         if let Some(room) = req.room.claim() {
             claims.add_additional("room", room).map_err(sign_err)?;
+        }
+        if !req.limits.is_empty() {
+            let lim = serde_json::to_value(&req.limits).map_err(|e| TicketError::Signing(e.to_string()))?;
+            claims.add_additional("lim", lim).map_err(sign_err)?;
         }
 
         let token = public::sign(&self.secret, &claims, None, Some(IMPLICIT_ASSERTION)).map_err(sign_err)?;
@@ -290,6 +325,10 @@ impl Verifier {
         }
         let trust = Trust::parse(str_claim("trust")?).ok_or(TicketError::BadClaim("trust"))?;
         let room = RoomGrant::from_claim(claims.get_claim("room").and_then(|v| v.as_str()));
+        let limits = match claims.get_claim("lim") {
+            None => Limits::default(),
+            Some(v) => serde_json::from_value(v.clone()).map_err(|_| TicketError::BadClaim("lim"))?,
+        };
         let expires_at = OffsetDateTime::parse(str_claim("exp")?, &Rfc3339)
             .map_err(|_| TicketError::BadClaim("exp"))?
             .unix_timestamp();
@@ -300,6 +339,7 @@ impl Verifier {
             app: app.to_string(),
             room,
             trust,
+            limits,
             id: str_claim("jti")?.to_string(),
             expires_at,
         })
@@ -317,6 +357,7 @@ mod tests {
             app: "game".into(),
             room,
             trust: Trust::Anonymous,
+            limits: Limits::default(),
             ttl: Duration::from_secs(60),
         }
     }
@@ -344,6 +385,29 @@ mod tests {
         assert!(!ticket.room.allows_join("OTHER1"));
         assert!(!ticket.room.allows_create());
         assert_eq!(ticket.id.len(), 32);
+    }
+
+    #[test]
+    fn limits_round_trip_and_stay_small() {
+        let (key, verifier) = setup();
+        let mut req = request(RoomGrant::Create);
+        req.limits = Limits {
+            bandwidth_bytes_per_sec: Some(32_768),
+            max_room_size: Some(8),
+            can_host: None,
+            can_host_public: Some(false),
+        };
+        let token = key.sign(&req).unwrap();
+        assert!(token.len() < 600, "ticket is {} bytes", token.len());
+
+        let ticket = verifier.verify(token.as_bytes()).unwrap();
+        assert_eq!(ticket.limits, req.limits);
+        assert!(ticket.limits.allows_hosting(false));
+        assert!(!ticket.limits.allows_hosting(true));
+
+        let plain = verifier.verify(key.sign(&request(RoomGrant::Any)).unwrap().as_bytes()).unwrap();
+        assert!(plain.limits.is_empty());
+        assert!(plain.limits.allows_hosting(true));
     }
 
     #[test]
