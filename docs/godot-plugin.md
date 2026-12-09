@@ -128,9 +128,31 @@ func kick_peer(id: int) -> void:
 After joining or hosting a room, everything remains the same as `ENetMultiplayerPeer`. Use `multiplayer.peer_connected` signals, `MultiplayerSynchronizers`, Spawners, etc.!
 
 
+### Using a Lobby (optional)
+Public relays can require a ticket from a lobby instead of an app ID, so only your game's players can use them. `NodeTunnelLobby` logs the player in with an anonymous device key (made on first run and saved in `user://`) and gets tickets:
+```python
+var lobby := NodeTunnelLobby.new("https://lobby.example.com", "my-app-id")
+lobby.error.connect(func(msg): print("Lobby: ", msg))
+if not await lobby.login_device():
+	return
+
+# Host: the lobby picks a relay.
+var room := await lobby.create_room()
+peer.connect_with_ticket(room.relay_address, room.ticket)
+await peer.authenticated
+peer.host_room(true, "My Game")
+
+# Join: by code, or pick one from await lobby.list_rooms().
+var room := await lobby.join_room("ABC123")
+peer.connect_with_ticket(room.relay_address, room.ticket)
+await peer.authenticated
+peer.join_room("ABC123")
+```
+Tickets work once and expire after about a minute, so ask the lobby for a new one each time you connect. A lobby is never required: `connect_to_relay` keeps working with relays in `open` or `app_id` mode, for LAN and self-hosted play. Consider offering players "Official servers / Custom relay / LAN".
+
 ### Hosting Your Own Nodetunnel Relay Server
 
-Hosting can be done on any platform by running the Rust project or using the Docker image. See server source: [https://github.com/NodeTunnel/relay-server](https://github.com/NodeTunnel/relay-server). 
+Hosting can be done on any platform by running the Rust project or using the Docker image. See [crates/relay-server](../crates/relay-server/README.md), and [crates/lobby](../crates/lobby/README.md) for the lobby.
 
 ## License
 MIT. See [LICENSE](LICENSE).

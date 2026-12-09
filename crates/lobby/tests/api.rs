@@ -1,0 +1,223 @@
+//! The HTTP API end to end, against an in-memory database.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use base64::Engine;
+use ed25519_compact::{KeyPair, Seed};
+use http_body_util::BodyExt;
+use nodetunnel_lobby::config::{defaults, Config};
+use nodetunnel_lobby::device::login_message;
+use nodetunnel_lobby::state::State;
+use nodetunnel_lobby::store::Store;
+use nodetunnel_ticket::{generate_keypair, RoomGrant, Trust, Verifier};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+const RELAY_TOKEN: &str = "relay-secret";
+
+fn config(secret: String) -> Config {
+    Config {
+        bind_address: defaults::bind_address(),
+        database_url: String::new(),
+        issuer_name: "lobby".into(),
+        issuer_secret_key: secret,
+        apps: vec!["game".into()],
+        apps_endpoint: String::new(),
+        apps_token: String::new(),
+        relay_token: RELAY_TOKEN.into(),
+        relays: vec![],
+        relay_timeout_secs: 90,
+        ticket_ttl_secs: 60,
+        session_ttl_secs: 3600,
+        challenge_secret: String::new(),
+        trust_proxy: false,
+        new_devices_per_ip_per_hour: 3,
+        logins_per_ip_per_minute: 100,
+        tickets_per_player_per_minute: 100,
+    }
+}
+
+struct Lobby {
+    app: Router,
+    verifier_for: Box<dyn Fn(&str) -> Verifier>,
+}
+
+async fn lobby() -> Lobby {
+    lobby_with(|_| {}).await
+}
+
+async fn lobby_with(tweak: impl FnOnce(&mut Config)) -> Lobby {
+    let (secret, public) = generate_keypair().unwrap();
+    let mut config = config(secret);
+    tweak(&mut config);
+    config.validate().unwrap();
+    let state = Arc::new(State::new(config, Store::memory().await.unwrap()).unwrap());
+    Lobby {
+        app: nodetunnel_lobby::router(state),
+        verifier_for: Box::new(move |relay_id| {
+            let mut v = Verifier::new(relay_id);
+            v.add_issuer(&format!("lobby:{public}")).unwrap();
+            v
+        }),
+    }
+}
+
+impl Lobby {
+    async fn call(&self, method: &str, uri: &str, auth: Option<&str>, body: Value) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(uri).header("content-type", "application/json");
+        if let Some(token) = auth {
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
+        let body = if body.is_null() { Body::empty() } else { Body::from(body.to_string()) };
+        let res = self.app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    async fn heartbeat(&self, token: &str, body: Value) -> StatusCode {
+        let req = Request::post("/v1/relays/heartbeat")
+            .header("content-type", "application/json")
+            .header("x-relay-token", token)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        self.app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    /// Logs in a device and returns (session, player_id).
+    async fn login(&self, kp: &KeyPair, app: &str) -> (StatusCode, Value) {
+        let (status, body) = self.call("POST", "/v1/auth/device/challenge", None, json!({ "app": app })).await;
+        if status != StatusCode::OK {
+            return (status, body);
+        }
+        let challenge = body["challenge"].as_str().unwrap().to_string();
+        let sig = kp.sk.sign(login_message(app, &challenge), None);
+        self.call("POST", "/v1/auth/device/login", None, json!({
+            "app": app,
+            "challenge": challenge,
+            "public_key": B64.encode(*kp.pk),
+            "signature": B64.encode(*sig),
+        })).await
+    }
+}
+
+fn relay_heartbeat(rooms: Value) -> Value {
+    json!({ "relay_id": "relay-1", "version": "0.1.0", "players": 1, "address": "relay.example:8080", "room_list": rooms })
+}
+
+#[tokio::test]
+async fn device_login_create_and_join() {
+    let lobby = lobby().await;
+    let host = KeyPair::from_seed(Seed::generate());
+    let guest = KeyPair::from_seed(Seed::generate());
+
+    let (status, login) = lobby.login(&host, "game").await;
+    assert_eq!(status, StatusCode::OK, "{login}");
+    let host_session = login["session"].as_str().unwrap().to_string();
+    let host_player = login["player_id"].as_str().unwrap().to_string();
+    assert!(host_player.starts_with("device:"));
+
+    // Same key, same player.
+    let (_, again) = lobby.login(&host, "game").await;
+    assert_eq!(again["player_id"], host_player.as_str());
+
+    // No relay has reported in yet.
+    let (status, _) = lobby.call("POST", "/v1/rooms", Some(&host_session), Value::Null).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    assert_eq!(lobby.heartbeat(RELAY_TOKEN, relay_heartbeat(json!([]))).await, StatusCode::NO_CONTENT);
+
+    let (status, created) = lobby.call("POST", "/v1/rooms", Some(&host_session), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["relay_id"], "relay-1");
+    assert_eq!(created["relay_address"], "relay.example:8080");
+    let ticket = (lobby.verifier_for)("relay-1").verify(created["ticket"].as_str().unwrap().as_bytes()).unwrap();
+    assert_eq!(ticket.player, host_player);
+    assert_eq!(ticket.app, "game");
+    assert_eq!(ticket.room, RoomGrant::Create);
+    assert_eq!(ticket.trust, Trust::Anonymous);
+
+    // The host made room QWE123 on the relay, and the relay reports it.
+    let rooms = json!([
+        { "code": "QWE123", "app": "game", "public": true, "metadata": "fun", "players": 1, "host": host_player },
+        { "code": "PRIV99", "app": "game", "public": false, "players": 1 },
+        { "code": "OTHER1", "app": "other", "public": true, "players": 1 },
+    ]);
+    lobby.heartbeat(RELAY_TOKEN, relay_heartbeat(rooms)).await;
+
+    let (_, login) = lobby.login(&guest, "game").await;
+    let guest_session = login["session"].as_str().unwrap().to_string();
+
+    let (status, list) = lobby.call("GET", "/v1/rooms", Some(&guest_session), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let codes: Vec<&str> = list["rooms"].as_array().unwrap().iter().map(|r| r["code"].as_str().unwrap()).collect();
+    assert_eq!(codes, vec!["QWE123"], "only this app's public rooms");
+
+    let (status, joined) = lobby.call("POST", "/v1/rooms/qwe123/join", Some(&guest_session), Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{joined}");
+    let ticket = (lobby.verifier_for)("relay-1").verify(joined["ticket"].as_str().unwrap().as_bytes()).unwrap();
+    assert_eq!(ticket.room, RoomGrant::Join("QWE123".into()));
+
+    // Private rooms are joinable by code, other apps' rooms are not.
+    let (status, _) = lobby.call("POST", "/v1/rooms/PRIV99/join", Some(&guest_session), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = lobby.call("POST", "/v1/rooms/OTHER1/join", Some(&guest_session), Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Logging out ends the session.
+    lobby.call("POST", "/v1/auth/logout", Some(&guest_session), Value::Null).await;
+    let (status, _) = lobby.call("GET", "/v1/rooms", Some(&guest_session), Value::Null).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn requests_without_a_valid_session_are_refused() {
+    let lobby = lobby().await;
+    for auth in [None, Some("made-up")] {
+        let (status, _) = lobby.call("POST", "/v1/rooms", auth, Value::Null).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
+async fn unknown_apps_cannot_log_in() {
+    let lobby = lobby().await;
+    let kp = KeyPair::from_seed(Seed::generate());
+    let (status, _) = lobby.login(&kp, "not-registered").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn heartbeats_need_the_relay_token() {
+    let lobby = lobby().await;
+    assert_eq!(lobby.heartbeat("wrong", relay_heartbeat(json!([]))).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(lobby.heartbeat("", relay_heartbeat(json!([]))).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn new_devices_are_rate_limited_per_ip_but_returning_ones_are_not() {
+    let lobby = lobby().await; // 3 new devices per IP per hour
+    let first = KeyPair::from_seed(Seed::generate());
+    assert_eq!(lobby.login(&first, "game").await.0, StatusCode::OK);
+    for _ in 0..2 {
+        assert_eq!(lobby.login(&KeyPair::from_seed(Seed::generate()), "game").await.0, StatusCode::OK);
+    }
+    assert_eq!(lobby.login(&KeyPair::from_seed(Seed::generate()), "game").await.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(lobby.login(&first, "game").await.0, StatusCode::OK, "known device still logs in");
+}
+
+#[tokio::test]
+async fn ticket_requests_are_rate_limited_per_player() {
+    let lobby = lobby_with(|c| c.tickets_per_player_per_minute = 2).await;
+    lobby.heartbeat(RELAY_TOKEN, relay_heartbeat(json!([]))).await;
+    let (_, login) = lobby.login(&KeyPair::from_seed(Seed::generate()), "game").await;
+    let session = login["session"].as_str().unwrap();
+    for _ in 0..2 {
+        assert_eq!(lobby.call("POST", "/v1/rooms", Some(session), Value::Null).await.0, StatusCode::OK);
+    }
+    assert_eq!(lobby.call("POST", "/v1/rooms", Some(session), Value::Null).await.0, StatusCode::TOO_MANY_REQUESTS);
+}

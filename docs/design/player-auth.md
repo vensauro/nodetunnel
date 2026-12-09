@@ -1,6 +1,6 @@
 # Player auth, tickets, limits and bans: design
 
-Status: plan (Dec 2026). Nothing here is implemented yet.
+Status: milestones 1 and 2 are implemented (Dec 2026); the rest is a plan.
 
 ## Problem
 
@@ -224,16 +224,17 @@ default.
 
 ```gdscript
 # Official servers, with a lobby
-var lobby := GdRelayLobby.new("https://lobby.example.com", APP_ID)
+var lobby := NodeTunnelLobby.new("https://lobby.example.com", APP_ID)
 await lobby.login_device()                       # anonymous, first provider
 # await lobby.login("steam", {ticket = Steam.getAuthTicketForWebApi("gdrelay")})
-var room := await lobby.create_room({public = true, max_players = 8})
+var room := await lobby.create_room()
 peer.connect_with_ticket(room.relay_address, room.ticket)
 
 # Self-hosted relay or LAN: no lobby at all
 peer.connect_to_relay("192.168.0.10:8080", APP_ID)   # app_id or open mode
-peer.host_room(false, "", "room password")
 ```
+
+(Classes keep the `NodeTunnel` prefix until the gdrelay rename.)
 
 The lobby is a separate class. `NodeTunnelPeer` keeps working without it.
 
@@ -244,9 +245,11 @@ The lobby is a separate class. `NodeTunnelPeer` keeps working without it.
    (`room` claim), and the `nodetunnel-ticket` crate with a `keygen`/`sign`
    CLI. Plugin: `connect_with_ticket`. Tested end to end with tickets signed
    by the CLI.
-2. **Lobby service with the `device` provider.** The control plane grows a
-   player API: device register/login, create/join room → ticket, relay
-   list from heartbeats.
+2. **Lobby service with the `device` provider** (done). `crates/lobby`:
+   device challenge/login, sessions, create/join/list rooms → tickets,
+   relays and rooms learned from relay heartbeats (sent within a second of
+   a room change). Plugin: `NodeTunnelLobby` (GDScript) and
+   `NodeTunnelDeviceKey`. See `crates/lobby/README.md`.
 3. **Limits and bans.** Per-app policy, the `lim` claim, room/app/global
    bans, the revocation list in the heartbeat reply.
 4. **Analytics.** Heartbeat counters, lobby events, dashboard charts.
@@ -272,6 +275,13 @@ The lobby is a separate class. `NodeTunnelPeer` keeps working without it.
   string (strings are capped at 256 bytes). A typical ticket is ~350 bytes,
   and the whole `AUTHENTICATE_TICKET` packet stays under 1200 bytes, so it is
   never fragmented.
+- **Rooms are learned from relays, not reported by hosts.** Relay
+  heartbeats carry the room list (code, app, public, metadata, player
+  count, host player), and are sent within a second of a change. The relay
+  is the source of truth, so a client can't advertise a room that doesn't
+  exist. The lobby keeps relays and rooms in memory and rebuilds them from
+  heartbeats after a restart; devices and sessions are in SQLite. Running
+  several lobby instances needs a shared store for both (later).
 - Room passwords (milestone 1 in the first draft) are left out of milestone
   1. Hosts can already reject joins with `join_validation`, checking
   whatever the joiner sent as metadata. A relay-enforced password comes

@@ -1,4 +1,6 @@
 use std::error::Error;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use serde::Serialize;
@@ -25,6 +27,13 @@ pub struct RelayServer {
     whitelist_results: mpsc::UnboundedReceiver<RemoteResult>,
     join_limiter: JoinLimiter,
 
+    /// Fingerprint of the rooms in the last heartbeat sent.
+    last_rooms_sent: Option<u64>,
+    /// Whether the last heartbeat was delivered. A failed one is retried
+    /// on the next room check instead of waiting for the regular interval.
+    heartbeat_delivered: Arc<AtomicBool>,
+    last_heartbeat_at: Option<Instant>,
+
     config: Config,
     apps: Apps,
     clients: Clients,
@@ -50,6 +59,37 @@ struct Heartbeat<'a> {
     version: &'a str,
     players: usize,
     rooms: usize,
+    /// Where players connect, if configured.
+    address: &'a str,
+    /// Every room, so a lobby can list them and route joins by code.
+    room_list: Vec<HeartbeatRoom<'a>>,
+}
+
+#[derive(Serialize, Hash)]
+struct HeartbeatRoom<'a> {
+    code: &'a str,
+    app: &'a str,
+    public: bool,
+    metadata: &'a str,
+    players: usize,
+    /// The host's player ID, if it connected with a ticket.
+    host: Option<&'a str>,
+}
+
+/// How often to check whether rooms changed. A lobby learns about a new room
+/// within this long, instead of waiting for the next regular heartbeat.
+const ROOM_CHANGE_CHECK: Duration = Duration::from_secs(1);
+const HEARTBEAT_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// Order-independent fingerprint of the room list.
+fn rooms_fingerprint(rooms: &[HeartbeatRoom<'_>]) -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let state = std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default();
+    rooms.iter().fold(rooms.len() as u64, |acc, room| {
+        let mut h = state.build_hasher();
+        std::hash::Hash::hash(room, &mut h);
+        acc.wrapping_add(h.finish())
+    })
 }
 
 impl RelayServer {
@@ -93,6 +133,9 @@ impl RelayServer {
             auth: AuthState { settings, whitelist, replay: ReplayCache::new() },
             whitelist_results,
             join_limiter: JoinLimiter::new(),
+            last_rooms_sent: None,
+            heartbeat_delivered: Arc::new(AtomicBool::new(false)),
+            last_heartbeat_at: None,
             config,
             apps: Apps::new(),
             clients: Clients::new(),
@@ -106,6 +149,8 @@ impl RelayServer {
         // TODO: remove magic numbers
         let mut resend  = tokio::time::interval(Duration::from_millis(50));
         let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+        let mut room_check = tokio::time::interval(ROOM_CHANGE_CHECK);
+        room_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         resend.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -149,36 +194,92 @@ impl RelayServer {
                 }
 
                 _ = heartbeat.tick() => {
-                    self.send_heartbeat();
+                    self.send_heartbeat(true);
+                }
+
+                _ = room_check.tick() => {
+                    self.send_heartbeat(false);
                 }
             }
         }
     }
 
-    fn send_heartbeat(&self) {
+    /// Sends a heartbeat. Unless `always`, only when the rooms changed.
+    fn send_heartbeat(&mut self, always: bool) {
         let endpoint = &self.config.heartbeat_endpoint;
         if endpoint.is_empty() {
             return;
         }
 
+        let room_list: Vec<HeartbeatRoom<'_>> = self.apps.iter()
+            .flat_map(|app| app.rooms.iter().map(move |room| (app, room)))
+            .map(|(app, room)| HeartbeatRoom {
+                code: &room.join_code,
+                app: &app.token,
+                public: room.is_public,
+                metadata: &room.metadata,
+                players: room.get_clients().len(),
+                host: self.clients.get(room.get_host())
+                    .and_then(|c| c.player.as_ref())
+                    .map(|p| p.id.as_str()),
+            })
+            .collect();
+
+        let fingerprint = rooms_fingerprint(&room_list);
+        if !always {
+            let now = Instant::now();
+            let delivered = self.heartbeat_delivered.load(Ordering::Relaxed);
+            let changed = self.last_rooms_sent != Some(fingerprint);
+            // Retrying a failed heartbeat waits a bit, so a lobby outage
+            // doesn't fill the log every second.
+            let retry_due = self.last_heartbeat_at
+                .is_none_or(|at| now.duration_since(at) >= HEARTBEAT_RETRY_DELAY);
+            if !(changed || (!delivered && retry_due)) {
+                return;
+            }
+        }
+        self.last_heartbeat_at = Some(Instant::now());
+
+        let token = if self.config.heartbeat_token.is_empty() {
+            &self.config.remote_whitelist_token
+        } else {
+            &self.config.heartbeat_token
+        };
         let body = Heartbeat {
             relay_id: &self.config.relay_id,
             version: env!("CARGO_PKG_VERSION"),
             players: self.clients.player_count(),
-            rooms: self.apps.iter().map(|app| app.rooms.iter().count()).sum(),
+            rooms: room_list.len(),
+            address: &self.config.public_address,
+            room_list,
         };
 
         let request = self.http_client
             .post(endpoint)
-            .header("X-Relay-Token", &self.config.remote_whitelist_token)
+            .header("X-Relay-Token", token)
             .json(&body);
+        self.last_rooms_sent = Some(fingerprint);
+        // Pessimistic until it lands, so the next check doesn't skip a
+        // change that is still in flight or lost.
+        self.heartbeat_delivered.store(false, Ordering::Relaxed);
+        let delivered_flag = self.heartbeat_delivered.clone();
 
         tokio::spawn(async move {
-            match request.send().await {
-                Ok(res) if res.status().is_success() => debug!("heartbeat sent"),
-                Ok(res) => warn!("heartbeat rejected: {}", res.status()),
-                Err(e) => warn!("heartbeat failed: {}", e),
-            }
+            let delivered = match request.send().await {
+                Ok(res) if res.status().is_success() => {
+                    debug!("heartbeat sent");
+                    true
+                }
+                Ok(res) => {
+                    warn!("heartbeat rejected: {}", res.status());
+                    false
+                }
+                Err(e) => {
+                    warn!("heartbeat failed: {}", e);
+                    false
+                }
+            };
+            delivered_flag.store(delivered, Ordering::Relaxed);
         });
     }
 

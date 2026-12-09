@@ -14,3 +14,5 @@ paperudp.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 godot = { version = "0.5.5", features = ["api-4-3", "register-docs"] }
+ed25519-compact = "2"
+base64 = "0.22"

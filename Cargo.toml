@@ -5,6 +5,7 @@ members = [
     "crates/relay-server",
     "crates/godot-plugin",
     "crates/ticket",
+    "crates/lobby",
 ]
 
 [workspace.package]
