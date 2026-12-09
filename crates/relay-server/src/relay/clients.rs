@@ -11,6 +11,16 @@ pub enum ClientState {
     InRoom { app_id: u64, room_id: u64 }
 }
 
+impl ClientState {
+    /// The app the client authenticated for.
+    pub fn app_id(&self) -> Option<u64> {
+        match self {
+            ClientState::Connected => None,
+            ClientState::Authenticated { app_id } | ClientState::InRoom { app_id, .. } => Some(*app_id),
+        }
+    }
+}
+
 /// Stores data about a client.
 /// See: `ClientState`
 #[derive(Default)]

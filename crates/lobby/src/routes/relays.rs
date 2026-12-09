@@ -36,7 +36,7 @@ pub struct Revocation {
 pub async fn heartbeat(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(hb): Json<Heartbeat>,
+    Json(mut hb): Json<Heartbeat>,
 ) -> ApiResult<Json<HeartbeatReply>> {
     let expected = &state.config.relay_token;
     let given = headers.get("x-relay-token").and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -47,9 +47,25 @@ pub async fn heartbeat(
         return Err(ApiError::BadRequest("Invalid relay_id".into()));
     }
     debug!("heartbeat from {}: {} players, {} rooms", hb.relay_id, hb.players, hb.room_list.len());
+    let usage = hb.usage.take();
+    let apps: Vec<String> = hb.app_players.keys().cloned().collect();
     state.relays.heartbeat(hb, Instant::now());
 
     let now = unix_now();
+    if state.config.analytics {
+        let players: Vec<(String, usize)> = apps.into_iter()
+            .map(|app| {
+                let n = state.relays.players_of(&app, Instant::now());
+                (app, n)
+            })
+            .collect();
+        state.store.record_peaks(&players, now).await?;
+        // An error makes the relay resend the batch.
+        if let Some(usage) = usage {
+            state.store.record_usage(&usage, now).await?;
+        }
+    }
+
     let window = i64::try_from(state.config.revocation_window_secs).unwrap_or(i64::MAX);
     let revoked = state.store.recent_player_bans(now.saturating_sub(window), now).await?
         .into_iter()

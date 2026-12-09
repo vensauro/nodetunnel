@@ -107,6 +107,8 @@ pub async fn device_login(
     let expires_at = unix.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX));
     state.store.create_session(&hash_token(&token), &session, unix, expires_at).await?;
 
+    state.count_action(&session, "logins", device::PROVIDER).await;
+
     Ok(Json(LoginResponse {
         session: token,
         player_id: session.player_id,

@@ -109,6 +109,7 @@ impl PaperInterface {
                             DecodeResult::None => {
                                 debug!("unknown packet: {:?}", &buf[..len]);
                                 self.remove_client(&session_id);
+                                self.pending_events.push(ServerEvent::ClientRemoved { client_id: session_id });
                             }
                         }
                     }
@@ -132,14 +133,15 @@ impl PaperInterface {
     }
 
     /// Limits are checked before encoding, because encoding a reliable packet
-    /// queues it for resend. An over-limit packet is dropped and reported as `Ok`.
+    /// queues it for resend. An over-limit packet is dropped and reported as `Ok(0)`;
+    /// otherwise returns the bytes charged.
     pub async fn send(
         &mut self,
         target: u64,
         data: Vec<u8>,
         channel: TransferChannel,
         class: TrafficClass,
-    ) -> Result<(), std::io::Error> {
+    ) -> Result<u64, std::io::Error> {
         if matches!(channel, TransferChannel::Reliable) && data.len() > MAX_RELIABLE_SEND_BYTES {
             error!(
                 "refusing to send {} byte reliable packet to {} (max {})",
@@ -157,7 +159,7 @@ impl PaperInterface {
 
         if !self.global_traffic.would_fit(charge, now) {
             debug!("dropping {} byte packet to {}: global rate limit", charge, target);
-            return Ok(());
+            return Ok(0);
         }
 
         let (budget, reported, label) = match class {
@@ -187,12 +189,12 @@ impl PaperInterface {
                 );
                 *reported = true;
             }
-            return Ok(());
+            return Ok(0);
         }
 
         let encoded = {
             let Some(session) = self.connection_manager.get_by_id(&target) else {
-                return Ok(());
+                return Ok(0);
             };
 
             if session.traffic.would_fit(charge, now) {
@@ -219,7 +221,7 @@ impl PaperInterface {
 
         // Charge global budgets only for packets that actually go out.
         let Some((pkt, addr)) = encoded else {
-            return Ok(());
+            return Ok(0);
         };
 
         self.global_traffic.consume(charge, now);
@@ -229,7 +231,7 @@ impl PaperInterface {
         }
 
         self.socket.send_to(&pkt, addr).await?;
-        Ok(())
+        Ok(charge)
     }
 
     pub async fn do_resends(&mut self, interval: Duration) {

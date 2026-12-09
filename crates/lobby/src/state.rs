@@ -8,6 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine;
 use nodetunnel_ticket::SigningKey;
 use sha2::{Digest, Sha256};
+use tracing::warn;
 
 use crate::apps::AppCheck;
 use crate::bans::{find_ip_ban, player_message};
@@ -64,6 +65,23 @@ impl State {
             store,
             config,
         })
+    }
+
+    /// Counts a player action for the statistics. Never fails the request.
+    pub async fn count_action(&self, session: &Session, metric: &str, label: &str) {
+        if self.config.analytics
+            && let Err(e) = self.store.count_player_action(&session.app, &session.player_id, metric, label, unix_now()).await
+        {
+            warn!("counting {metric} failed: {e}");
+        }
+    }
+
+    pub async fn count_limit_hit(&self, session: &Session, kind: &str) {
+        if self.config.analytics
+            && let Err(e) = self.store.count_limit_hit(&session.app, &session.player_id, kind, unix_now()).await
+        {
+            warn!("counting a limit hit failed: {e}");
+        }
     }
 
     /// The caller's IP: the socket peer, or `X-Forwarded-For` behind a trusted proxy.

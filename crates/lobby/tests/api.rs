@@ -38,6 +38,7 @@ fn config(secret: String) -> Config {
         admin_token: ADMIN_TOKEN.into(),
         default_policy: String::new(),
         revocation_window_secs: 6 * 3600,
+        analytics: true,
         trust_proxy: false,
         new_devices_per_ip_per_hour: 3,
         logins_per_ip_per_minute: 100,
@@ -359,4 +360,63 @@ async fn admin_api_needs_its_token() {
         "scope": "global", "target_kind": "player", "target": "no-provider", "reason": "x", "author": "y"
     })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+fn total(counts: &Value) -> u64 {
+    counts.as_object().unwrap().values().map(|v| v.as_u64().unwrap()).sum()
+}
+
+#[tokio::test]
+async fn stats_combine_relay_usage_and_lobby_activity() {
+    let lobby = lobby_with(|c| c.tickets_per_player_per_minute = 1).await;
+    let mut hb = relay_heartbeat(json!([]));
+    hb["app_players"] = json!({ "game": 3 });
+    hb["usage"] = json!({ "boot_id": "b1", "seq": 1, "apps": [{
+        "app": "game", "bytes": 1000, "rooms": 2,
+        "disconnects": { "left": 4 }, "rejected": { "full": 1 },
+        "limit_hits": { "join_attempts": 5 }, "limited_players": { "device:bad": 5 },
+    }]});
+    // The second one is a resend after a lost reply.
+    assert_eq!(lobby.heartbeat(RELAY_TOKEN, hb.clone()).await, StatusCode::OK);
+    assert_eq!(lobby.heartbeat(RELAY_TOKEN, hb).await, StatusCode::OK);
+    let second = json!({ "relay_id": "relay-2", "app_players": { "game": 4 } });
+    assert_eq!(lobby.heartbeat(RELAY_TOKEN, second).await, StatusCode::OK);
+
+    let (session, player) = lobby.session(&KeyPair::from_seed(Seed::generate())).await;
+    assert_eq!(lobby.call("POST", "/v1/rooms", Some(&session), Value::Null).await.0, StatusCode::OK);
+    assert_eq!(lobby.call("POST", "/v1/rooms", Some(&session), Value::Null).await.0, StatusCode::TOO_MANY_REQUESTS);
+
+    let (status, stats) = lobby.admin("GET", "/v1/admin/apps/game/stats?days=7", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{stats}");
+    assert_eq!((&stats["enabled"], &stats["players_now"]), (&json!(true), &json!(7)));
+    let days = stats["days"].as_array().unwrap();
+    assert_eq!(days.len(), 7);
+    let today = &days[6];
+    assert_eq!((&today["bytes"], &today["rooms"], &today["peak_players"]), (&json!(1000), &json!(2), &json!(7)));
+    assert_eq!(today["disconnects"], json!({ "left": 4 }));
+    assert_eq!(today["logins"], json!({ "device": 1 }));
+    assert_eq!(today["tickets"], json!({ "host": 1 }));
+    assert_eq!(today["limit_hits"], json!({ "join_attempts": 5, "tickets_per_minute": 1 }));
+    assert_eq!(total(&today["players"]), 2);
+    assert_eq!(stats["limited_players"], json!([{ "player": "device:bad", "hits": 5 }, { "player": player, "hits": 1 }]));
+
+    let (_, other) = lobby.admin("GET", "/v1/admin/apps/other/stats", Value::Null).await;
+    assert!(other["days"].as_array().unwrap().iter().all(|d| d["bytes"] == 0));
+    assert_eq!(lobby.call("GET", "/v1/admin/apps/game/stats", None, Value::Null).await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn nothing_is_counted_when_analytics_is_off() {
+    let lobby = lobby_with(|c| c.analytics = false).await;
+    let mut hb = relay_heartbeat(json!([]));
+    hb["app_players"] = json!({ "game": 3 });
+    hb["usage"] = json!({ "boot_id": "b1", "seq": 1, "apps": [{ "app": "game", "bytes": 1000 }] });
+    assert_eq!(lobby.heartbeat(RELAY_TOKEN, hb).await, StatusCode::OK);
+    lobby.session(&KeyPair::from_seed(Seed::generate())).await;
+
+    let (_, stats) = lobby.admin("GET", "/v1/admin/apps/game/stats?days=1", Value::Null).await;
+    assert_eq!(stats["enabled"], false);
+    let today = &stats["days"][0];
+    assert_eq!((&today["bytes"], &today["peak_players"]), (&json!(0), &json!(0)));
+    assert_eq!((total(&today["logins"]), total(&today["players"])), (0, 0));
 }

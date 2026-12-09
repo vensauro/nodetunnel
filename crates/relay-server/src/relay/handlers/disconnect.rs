@@ -31,20 +31,29 @@ impl<'a> DisconnectHandler<'a> {
         }
     }
 
-    pub async fn handle_disconnect(&mut self, client_id: u64) {
+    /// Cleans up after a client. `cause` is the label it is counted under.
+    pub async fn handle_disconnect(&mut self, client_id: u64, cause: &'static str) {
         let Some(client) = self.clients.remove(client_id) else {
             warn!("unregistered client disconnected");
             return;
         };
 
+        self.count(&client.state, cause);
         if let ClientState::InRoom { app_id, room_id } = client.state {
             self.handle_room_disconnect(client_id, app_id, room_id).await;
         }
     }
 
+    /// Clients that never authenticated are not counted.
+    fn count(&mut self, state: &ClientState, cause: &'static str) {
+        if let Some(app) = state.app_id().and_then(|id| self.apps.get_mut(id)) {
+            app.usage.disconnect(cause);
+        }
+    }
+
     pub async fn handle_leave(&mut self, client_id: u64) {
         self.udp.remove_client(&client_id);
-        self.handle_disconnect(client_id).await;
+        self.handle_disconnect(client_id, "left").await;
     }
 
     pub async fn kick_peer(&mut self, sender_id: u64, app_id: u64, room_id: u64, peer_id: i32) {
@@ -66,7 +75,7 @@ impl<'a> DisconnectHandler<'a> {
             return;
         }
 
-        self.drop_client(target, "Kicked by host").await;
+        self.drop_client(target, "Kicked by host", "kicked").await;
     }
 
     /// Kicks a peer and bans it from the room until the room closes.
@@ -92,11 +101,11 @@ impl<'a> DisconnectHandler<'a> {
                 room.ban(key);
             }
         }
-        self.drop_client(target, "Banned by host").await;
+        self.drop_client(target, "Banned by host", "room_ban").await;
     }
 
-    pub async fn drop_client(&mut self, client_id: u64, reason: &str) {
-        self.handle_disconnect(client_id).await;
+    pub async fn drop_client(&mut self, client_id: u64, reason: &str, cause: &'static str) {
+        self.handle_disconnect(client_id, cause).await;
         self.notify_and_disconnect(client_id, reason).await;
     }
 
@@ -148,7 +157,9 @@ impl<'a> DisconnectHandler<'a> {
         ).remove_room(app_id, room_id);
 
         for peer_id in peers_to_kick {
-            self.clients.remove(peer_id);
+            if let Some(peer) = self.clients.remove(peer_id) {
+                self.count(&peer.state, "host_left");
+            }
             self.notify_and_disconnect(peer_id, "Host left the room").await;
         }
     }
@@ -193,7 +204,7 @@ impl<'a> DisconnectHandler<'a> {
             channel,
             TrafficClass::Control,
         ).await {
-            Ok(()) => {},
+            Ok(_) => {},
             Err(e) => warn!("failed to send packet: {}", e)
         }
     }
@@ -300,6 +311,18 @@ mod tests {
         f.handler().ban_peer(PEER, app_id, room_id, OTHER_GD).await;
 
         assert!(f.gd_in_room(OTHER_GD));
+    }
+
+    #[tokio::test]
+    async fn disconnects_are_counted_by_cause() {
+        let mut f = Fixture::new().await;
+        let (app_id, room_id) = (f.app_id, f.room_id);
+
+        f.handler().kick_peer(HOST, app_id, room_id, PEER_GD).await;
+        f.handler().handle_leave(HOST).await;
+
+        let counts = &f.apps.get(app_id).unwrap().usage.disconnects;
+        assert_eq!(counts.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(), [("host_left", 1), ("kicked", 1), ("left", 1)]);
     }
 
     #[tokio::test]

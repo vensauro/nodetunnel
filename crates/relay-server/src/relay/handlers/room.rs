@@ -60,6 +60,7 @@ impl<'a> RoomHandler<'a> {
             return;
         };
 
+        app.usage.rooms += 1;
         let room = app.rooms.create(sender_id, is_public, metadata.to_string());
         room.max_players = max_players;
         let join_code = room.join_code.clone();

@@ -19,6 +19,7 @@ The default local URL is `http://localhost:5173`.
 
 - `/signup` and `/login`: Better Auth email/password authentication.
 - `/`: authenticated application dashboard.
+- `/apps/:appId`: statistics of one of your apps, read from the lobby. Needs `LOBBY_URL` and `LOBBY_ADMIN_TOKEN` here and `ANALYTICS=true` on the lobby.
 - `GET /api/apps`: list the current user's apps.
 - `POST /api/apps`: create an app for the current user.
 - `GET /internal/apps/:appId`: relay-only validation using `X-Relay-Token`. Point the relay at it with `REMOTE_WHITELIST_ENDPOINT=https://<control-plane>/internal/apps` and `REMOTE_WHITELIST_TOKEN` set to `CONTROL_PLANE_RELAY_TOKEN`.

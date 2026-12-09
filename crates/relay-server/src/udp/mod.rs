@@ -1,4 +1,4 @@
 mod error;
 pub mod common;
 pub mod paper_interface;
-mod sessions;
+pub(crate) mod sessions;
