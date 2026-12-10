@@ -154,6 +154,13 @@ peer.connect_with_ticket(room.relay_address, room.ticket)
 await peer.authenticated
 peer.join_room("ABC123")
 ```
+On Steam, log in with the player's Steam account instead. This needs [GodotSteam](https://godotsteam.com), initialized and running its callbacks, and [Steam login set up on the lobby](../crates/lobby/README.md#steam-login):
+```python
+if not await lobby.login_steam():
+	return  # or fall back to login_device(), which is a different player
+```
+With another Steam library, make a Web API ticket for `lobby.steam_identity()` and pass it to `lobby.login_steam_ticket(ticket)`.
+
 Tickets work once and expire after about a minute, so ask the lobby for a new one each time you connect. A lobby is never required: `connect_to_relay` keeps working with relays in `open` or `app_id` mode, for LAN and self-hosted play. Consider offering players "Official servers / Custom relay / LAN".
 
 ### Hosting Your Own Nodetunnel Relay Server

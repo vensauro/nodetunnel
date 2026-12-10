@@ -1,7 +1,7 @@
 class_name NodeTunnelLobby
 extends RefCounted
-## Client for a NodeTunnel lobby: anonymous device login, the room list, and
-## tickets to host or join rooms on the lobby's relays.
+## Client for a NodeTunnel lobby: anonymous device or Steam login, the room
+## list, and tickets to host or join rooms on the lobby's relays.
 ##
 ## The lobby is optional. Without one, use [method NodeTunnelPeer.connect_to_relay].
 ## [codeblock]
@@ -20,6 +20,7 @@ signal error(message: String)
 
 const LOGIN_MESSAGE := "gdrelay-device-login-v1\n%s\n%s"
 const TIMEOUT_SEC := 10.0
+const STEAM_RESULT_OK := 1
 
 var base_url: String
 var app_id: String
@@ -27,7 +28,8 @@ var app_id: String
 var key_path: String
 ## Bearer token of the current session, empty when logged out.
 var session := ""
-## This player's ID, for example [code]device:3f9a…[/code].
+## This player's ID, for example [code]device:3f9a…[/code] or
+## [code]steam:7656…[/code].
 var player_id := ""
 
 
@@ -55,11 +57,61 @@ func login_device() -> bool:
 		public_key = key.get_public_key(),
 		signature = key.sign(LOGIN_MESSAGE % [app_id, challenge]),
 	})
-	if not res.ok:
+	return _start_session(res)
+
+
+## Logs in as the current Steam user. Needs GodotSteam, already initialized
+## and running its callbacks, and Steam login set up for this app on the lobby.
+## Returns [code]true[/code] on success. On failure the game can fall back to
+## [method login_device], which is a different player.
+func login_steam() -> bool:
+	# Looked up at runtime, so the addon works without GodotSteam.
+	var steam: Object = Engine.get_singleton("Steam") if Engine.has_singleton("Steam") else null
+	if steam == null or not steam.has_method("getAuthTicketForWebApi"):
+		_fail("Steam is not available")
 		return false
-	session = res.body.get("session", "")
-	player_id = res.body.get("player_id", "")
-	return session != ""
+
+	# The callback may come for a ticket the game requested itself.
+	var answers := {}
+	var on_ticket := func(handle: int, result: int, size: int, buffer: Variant) -> void:
+		answers[handle] = PackedByteArray(buffer).slice(0, size) if result == STEAM_RESULT_OK else PackedByteArray()
+	steam.connect("get_ticket_for_web_api", on_ticket)
+	var handle: int = steam.call("getAuthTicketForWebApi", steam_identity())
+	var tree := Engine.get_main_loop() as SceneTree
+	var deadline := Time.get_ticks_msec() + int(TIMEOUT_SEC * 1000)
+	while handle != 0 and not answers.has(handle) and Time.get_ticks_msec() < deadline:
+		await tree.process_frame
+	steam.disconnect("get_ticket_for_web_api", on_ticket)
+
+	var ticket: PackedByteArray = answers.get(handle, PackedByteArray())
+	var ok := false
+	if ticket.is_empty():
+		_fail("Steam did not provide a login ticket")
+	else:
+		ok = await login_steam_ticket(ticket)
+	if handle != 0:
+		# The lobby has checked it; from here on nobody else can use it.
+		steam.call("cancelAuthTicket", handle)
+	return ok
+
+
+## Like [method login_steam], for games that don't use GodotSteam: pass the
+## ticket from [code]GetAuthTicketForWebApi[/code], made with
+## [method steam_identity] as its identity. Cancel the ticket afterwards.
+func login_steam_ticket(ticket: PackedByteArray) -> bool:
+	var res := await _request(HTTPClient.METHOD_POST, "/v1/auth/steam/login", {
+		app = app_id,
+		ticket = ticket.hex_encode(),
+	})
+	return _start_session(res)
+
+
+## The identity Steam tickets for this lobby must be made with. It comes from
+## the lobby's address, so a ticket sent to one lobby is useless on another.
+func steam_identity() -> String:
+	var url := base_url.strip_edges().to_lower()
+	var host := url.get_slice("://", 1) if url.contains("://") else url
+	return ("nodetunnel-steam-v1\n" + host.get_slice("/", 0)).sha256_text().left(24)
 
 
 ## Public rooms of this app. Each has [code]code[/code], [code]metadata[/code]
@@ -90,6 +142,14 @@ func logout() -> void:
 		await _request(HTTPClient.METHOD_POST, "/v1/auth/logout")
 	session = ""
 	player_id = ""
+
+
+func _start_session(res: Dictionary) -> bool:
+	if not res.ok:
+		return false
+	session = res.body.get("session", "")
+	player_id = res.body.get("player_id", "")
+	return session != ""
 
 
 func _load_or_create_key() -> NodeTunnelDeviceKey:

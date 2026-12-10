@@ -1,6 +1,6 @@
 # Player auth, tickets, limits and bans: design
 
-Status: milestones 1 to 4 are implemented (Dec 2026); the rest is a plan.
+Status: milestones 1 to 5 are implemented (Dec 2026); the rest is a plan.
 
 ## Problem
 
@@ -118,6 +118,25 @@ trust needed for each action (for example "anyone can join, only
   anonymous play. Bans on anonymous IDs are therefore weak, and the docs say
   so.
 
+### Steam
+
+- The plugin asks GodotSteam for a Web API ticket (`login_steam()`), the
+  lobby checks it with `AuthenticateUserTicket` and then
+  `CheckAppOwnership`. Family Sharing, free weekends and PC cafés count as
+  owning the game.
+- **Tickets are bound to one lobby.** Steam tickets carry an identity, and
+  ours is a hash of the lobby's host as the game sees it. With a fixed name,
+  any community lobby could pass a player's ticket on to the official lobby
+  and log in as them. The lobby needs `PUBLIC_URL` for this.
+- Each app has its own Steam app ID and publisher key, set through the admin
+  API. Keys are encrypted in the database with `SECRETS_KEY` and never
+  returned.
+- A ban also applies to accounts borrowing the game from the banned player,
+  from their next login. Players the publisher banned on Steam are refused.
+  VAC bans are ignored.
+- Ownership is checked at login, so a refund takes effect when the session
+  ends (`SESSION_TTL_SECS`).
+
 ## Tickets
 
 A ticket is a short, signed statement from an issuer: "this player may join
@@ -232,7 +251,7 @@ with `ANALYTICS=true`, in its own database.
 # Official servers, with a lobby
 var lobby := NodeTunnelLobby.new("https://lobby.example.com", APP_ID)
 await lobby.login_device()                       # anonymous, first provider
-# await lobby.login("steam", {ticket = Steam.getAuthTicketForWebApi("gdrelay")})
+# await lobby.login_steam()                      # with GodotSteam
 var room := await lobby.create_room()
 peer.connect_with_ticket(room.relay_address, room.ticket)
 
@@ -262,7 +281,8 @@ The lobby is a separate class. `NodeTunnelPeer` keeps working without it.
    lobby, revocations in heartbeat replies, `BANNED_IPS` on relays.
 4. **Analytics** (done). Usage counters in relay heartbeats, daily
    statistics in the lobby, a statistics page per app in the dashboard.
-5. **Steam provider.**
+5. **Steam provider** (done). `login_steam()` in the plugin, per-app Steam
+   settings in the lobby's admin API.
 6. **`account` provider** (email + OAuth).
 7. **Ticket-carried session keys** for UDP encryption (ties into the voice
    design's encryption milestone).

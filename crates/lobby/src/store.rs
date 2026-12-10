@@ -140,6 +140,37 @@ impl Store {
         Ok(res.rows_affected() > 0)
     }
 
+    // Steam
+
+    pub async fn steam_app(&self, app: &str) -> Result<Option<SteamAppRow>, sqlx::Error> {
+        sqlx::query_as("SELECT steam_app_id, encrypted_key, updated_at, updated_by FROM steam_apps WHERE app = ?")
+            .bind(app)
+            .fetch_optional(&self.pool)
+            .await
+    }
+
+    pub async fn set_steam_app(&self, app: &str, steam_app_id: u32, encrypted_key: &str, actor: &str, now: i64) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO steam_apps (app, steam_app_id, encrypted_key, updated_at, updated_by) VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT (app) DO UPDATE SET steam_app_id = excluded.steam_app_id,
+                 encrypted_key = excluded.encrypted_key,
+                 updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+        )
+        .bind(app)
+        .bind(steam_app_id)
+        .bind(encrypted_key)
+        .bind(now)
+        .bind(actor)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_steam_app(&self, app: &str) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM steam_apps WHERE app = ?").bind(app).execute(&self.pool).await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     // Bans
 
     const ACTIVE: &'static str = "lifted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)";
@@ -260,6 +291,14 @@ impl Store {
         .fetch_all(&self.pool)
         .await
     }
+}
+
+#[derive(sqlx::FromRow)]
+pub struct SteamAppRow {
+    pub steam_app_id: u32,
+    pub encrypted_key: String,
+    pub updated_at: i64,
+    pub updated_by: String,
 }
 
 #[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]

@@ -97,6 +97,68 @@ pub async fn delete_policy(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Binds an encrypted key to its app.
+pub fn steam_key_context(app: &str) -> String {
+    format!("steam_web_api_key:{app}")
+}
+
+/// The key itself is never returned.
+pub async fn get_steam(State(state): State<AppState>, headers: HeaderMap, Path(app): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+    authorize(&state, &headers)?;
+    check_app(&app)?;
+    let row = state.store.steam_app(&app).await?.ok_or_else(|| ApiError::NotFound("Steam login is not set up for this app".into()))?;
+    Ok(Json(json!({ "app": app, "steam_app_id": row.steam_app_id, "updated_at": row.updated_at, "updated_by": row.updated_by })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutSteam {
+    actor: String,
+    steam_app_id: u32,
+    /// Publisher Web API key.
+    web_api_key: String,
+}
+
+pub async fn put_steam(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(app): Path<String>,
+    Json(req): Json<PutSteam>,
+) -> ApiResult<StatusCode> {
+    authorize(&state, &headers)?;
+    check_app(&app)?;
+    let Some(steam) = &state.steam else {
+        return Err(ApiError::BadRequest("Set PUBLIC_URL and SECRETS_KEY on the lobby first".into()));
+    };
+    if req.actor.trim().is_empty() {
+        return Err(ApiError::BadRequest("actor is required".into()));
+    }
+    let key = req.web_api_key.trim();
+    if req.steam_app_id == 0 || key.is_empty() || key.len() > 128 || !key.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(ApiError::BadRequest("Invalid steam_app_id or web_api_key".into()));
+    }
+    let encrypted = steam.secrets.encrypt(key, &steam_key_context(&app)).map_err(ApiError::Internal)?;
+    let now = unix_now();
+    state.store.set_steam_app(&app, req.steam_app_id, &encrypted, &req.actor, now).await?;
+    state.store.audit(&req.actor, "steam.set", Some(&app), &json!({ "steam_app_id": req.steam_app_id }), now).await?;
+    info!("{} set up Steam login for {app}", req.actor);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn delete_steam(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(app): Path<String>,
+    Query(actor): Query<Actor>,
+) -> ApiResult<StatusCode> {
+    authorize(&state, &headers)?;
+    check_app(&app)?;
+    if state.store.delete_steam_app(&app).await? {
+        state.store.audit(&actor.actor, "steam.delete", Some(&app), &json!({}), unix_now()).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 #[derive(Deserialize)]
 pub struct BanFilter {
     app: Option<String>,

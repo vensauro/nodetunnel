@@ -17,6 +17,7 @@ envy = "0.4"
 hmac = "0.12"
 ipnet = "2"
 nodetunnel-ticket.workspace = true
+pasetors = "0.8.1"
 rand = "0.9"
 reqwest = { version = "0.12.25", features = ["json"] }
 serde = { version = "1", features = ["derive"] }

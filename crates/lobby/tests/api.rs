@@ -39,6 +39,9 @@ fn config(secret: String) -> Config {
         default_policy: String::new(),
         revocation_window_secs: 6 * 3600,
         analytics: true,
+        public_url: "https://lobby.example.com".into(),
+        secrets_key: "0123456789abcdef0123456789abcdef".into(),
+        steam_api_url: defaults::steam_api_url(),
         trust_proxy: false,
         new_devices_per_ip_per_hour: 3,
         logins_per_ip_per_minute: 100,
@@ -419,4 +422,142 @@ async fn nothing_is_counted_when_analytics_is_off() {
     let today = &stats["days"][0];
     assert_eq!((&today["bytes"], &today["peak_players"]), (&json!(0), &json!(0)));
     assert_eq!((total(&today["logins"]), total(&today["players"])), (0, 0));
+}
+
+const STEAM_KEY: &str = "PUBLISHERKEY123";
+const OWNER: u64 = 76561190000000001;
+const BORROWER: u64 = 76561190000000002;
+const PIRATE: u64 = 76561190000000003;
+
+/// A stand-in for the Steam Web API. Tickets: aa = owner, bb = borrows from
+/// the owner, cc = doesn't own the game, dd = banned by the publisher.
+async fn fake_steam() -> String {
+    use axum::extract::Query;
+    use axum::http::HeaderMap;
+    use axum::routing::get;
+    use axum::Json;
+    use std::collections::HashMap;
+
+    type Params = Query<HashMap<String, String>>;
+    fn key_ok(headers: &HeaderMap, q: &HashMap<String, String>) -> bool {
+        headers.get("x-webapi-key").is_some_and(|k| k == STEAM_KEY) && q["appid"] == "480" && !q.contains_key("key")
+    }
+    async fn auth(headers: HeaderMap, Query(q): Params) -> Result<Json<Value>, StatusCode> {
+        if !key_ok(&headers, &q) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let expected = nodetunnel_lobby::steam::identity_for("https://lobby.example.com");
+        let (id, owner) = match q["ticket"].as_str() {
+            "aa" | "dd" if q["identity"] == expected => (OWNER, OWNER),
+            "bb" => (BORROWER, OWNER),
+            "cc" => (PIRATE, PIRATE),
+            _ => return Ok(Json(json!({ "response": { "error": { "errorcode": 101, "errordesc": "Invalid ticket" } } }))),
+        };
+        Ok(Json(json!({ "response": { "params": {
+            "result": "OK", "steamid": id.to_string(), "ownersteamid": owner.to_string(),
+            "vacbanned": false, "publisherbanned": q["ticket"] == "dd",
+        } } })))
+    }
+    async fn owns(headers: HeaderMap, Query(q): Params) -> Result<Json<Value>, StatusCode> {
+        if !key_ok(&headers, &q) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(Json(json!({ "appownership": { "ownsapp": q["steamid"] != PIRATE.to_string(), "permanent": true, "result": "OK" } })))
+    }
+
+    let app = Router::new()
+        .route("/ISteamUserAuth/AuthenticateUserTicket/v1/", get(auth))
+        .route("/ISteamUser/CheckAppOwnership/v4/", get(owns));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+impl Lobby {
+    async fn steam_login(&self, ticket: &str) -> (StatusCode, Value) {
+        self.call("POST", "/v1/auth/steam/login", None, json!({ "app": "game", "ticket": ticket })).await
+    }
+
+    async fn set_steam(&self, key: &str) -> StatusCode {
+        let body = json!({ "actor": "dev", "steam_app_id": 480, "web_api_key": key });
+        self.admin("PUT", "/v1/admin/apps/game/steam", body).await.0
+    }
+}
+
+#[tokio::test]
+async fn steam_login_gives_platform_owner_tickets() {
+    let url = fake_steam().await;
+    let lobby = lobby_with(|c| c.steam_api_url = url).await;
+    assert_eq!(lobby.steam_login("aa").await.0, StatusCode::FORBIDDEN, "not set up yet");
+    assert_eq!(lobby.set_steam(STEAM_KEY).await, StatusCode::NO_CONTENT);
+
+    let (status, login) = lobby.steam_login("aa").await;
+    assert_eq!(status, StatusCode::OK, "{login}");
+    assert_eq!(login["player_id"], format!("steam:{OWNER}"));
+    assert_eq!(login["trust"], "platform_owner");
+
+    lobby.heartbeat(RELAY_TOKEN, relay_heartbeat(json!([]))).await;
+    let (_, room) = lobby.call("POST", "/v1/rooms", login["session"].as_str(), Value::Null).await;
+    let ticket = (lobby.verifier_for)("relay-1").verify(room["ticket"].as_str().unwrap().as_bytes()).unwrap();
+    assert_eq!((ticket.player, ticket.trust), (format!("steam:{OWNER}"), Trust::PlatformOwner));
+
+    let (_, stats) = lobby.admin("GET", "/v1/admin/apps/game/stats?days=1", Value::Null).await;
+    assert_eq!(stats["days"][0]["players"], json!({ "steam": 1 }));
+}
+
+#[tokio::test]
+async fn steam_login_refusals() {
+    let url = fake_steam().await;
+    let lobby = lobby_with(|c| c.steam_api_url = url).await;
+    lobby.set_steam(STEAM_KEY).await;
+
+    for bad in ["", "zz", "ee", &"a".repeat(5121)] {
+        assert_eq!(lobby.steam_login(bad).await.0, StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(lobby.steam_login("cc").await.0, StatusCode::FORBIDDEN, "doesn't own the game");
+    assert_eq!(lobby.steam_login("dd").await.0, StatusCode::FORBIDDEN, "banned by the publisher");
+
+    // A ban on the owner also stops accounts that borrow the game from them.
+    assert_eq!(lobby.steam_login("bb").await.0, StatusCode::OK);
+    lobby.admin("POST", "/v1/admin/bans", json!({
+        "scope": "app", "app": "game", "target_kind": "player", "target": format!("steam:{OWNER}"), "reason": "r", "author": "dev",
+    })).await;
+    assert_eq!(lobby.steam_login("aa").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(lobby.steam_login("bb").await.0, StatusCode::FORBIDDEN);
+
+    // Our misconfiguration is not the player's fault.
+    lobby.set_steam("WRONGKEY").await;
+    assert_eq!(lobby.steam_login("aa").await.0, StatusCode::SERVICE_UNAVAILABLE);
+    lobby.admin("PUT", "/v1/admin/apps/game/policy", json!({ "actor": "dev", "policy": { "providers": ["device"] } })).await;
+    assert_eq!(lobby.steam_login("aa").await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn steam_tickets_for_another_lobby_are_refused() {
+    let url = fake_steam().await;
+    let lobby = lobby_with(|c| {
+        c.steam_api_url = url;
+        c.public_url = "https://evil.example.com".into();
+    }).await;
+    lobby.set_steam(STEAM_KEY).await;
+    assert_eq!(lobby.steam_login("aa").await.0, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn the_steam_key_never_comes_back_out() {
+    let lobby = lobby().await;
+    assert_eq!(lobby.admin("GET", "/v1/admin/apps/game/steam", Value::Null).await.0, StatusCode::NOT_FOUND);
+    lobby.set_steam(STEAM_KEY).await;
+    let (_, shown) = lobby.admin("GET", "/v1/admin/apps/game/steam", Value::Null).await;
+    assert_eq!(shown["steam_app_id"], 480);
+    let (_, audit) = lobby.admin("GET", "/v1/admin/audit", Value::Null).await;
+    assert_eq!(audit[0]["action"], "steam.set");
+    assert!(!format!("{shown}{audit}").contains(STEAM_KEY));
+
+    assert_eq!(lobby.admin("DELETE", "/v1/admin/apps/game/steam?actor=dev", Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(lobby.admin("GET", "/v1/admin/apps/game/steam", Value::Null).await.0, StatusCode::NOT_FOUND);
+
+    let off = lobby_with(|c| { c.public_url.clear(); c.secrets_key.clear(); }).await;
+    assert_eq!(off.set_steam(STEAM_KEY).await, StatusCode::BAD_REQUEST);
 }

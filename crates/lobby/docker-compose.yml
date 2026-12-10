@@ -4,6 +4,7 @@
 #   PUBLIC_HOST                            the host players reach the relay at
 #   APPS                                   your app IDs
 #   ADMIN_TOKEN                            optional, enables the admin API
+#   PUBLIC_URL / SECRETS_KEY               optional, for Steam login
 #   ANALYTICS                              optional, true keeps statistics
 services:
   lobby:
@@ -23,6 +24,8 @@ services:
       - ADMIN_TOKEN=${ADMIN_TOKEN:-}
       - DEFAULT_POLICY=${DEFAULT_POLICY:-}
       - ANALYTICS=${ANALYTICS:-false}
+      - PUBLIC_URL=${PUBLIC_URL:-}
+      - SECRETS_KEY=${SECRETS_KEY:-}
       - TRUST_PROXY=${TRUST_PROXY:-false}
 
   relay:

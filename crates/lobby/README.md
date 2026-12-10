@@ -35,6 +35,7 @@ take `Authorization: Bearer <session>`.
 |---|---|---|
 | `POST /v1/auth/device/challenge` | `{app}` | `{challenge, expires_in}` |
 | `POST /v1/auth/device/login` | `{app, challenge, public_key, signature}` | `{session, player_id, trust, expires_in}` |
+| `POST /v1/auth/steam/login` | `{app, ticket}` | same, see Steam login |
 | `POST /v1/auth/logout` 🔒 | | 204 |
 | `GET /v1/rooms` 🔒 | | `{rooms: [{code, metadata, players, relay_id}]}` (public rooms of the session's app) |
 | `POST /v1/rooms` 🔒 | | `{relay_id, relay_address, ticket, expires_in}`: host a new room |
@@ -53,6 +54,9 @@ the control plane. Every change is written to the audit log with its actor.
 | `PUT /v1/admin/apps/{app}/policy` | `{actor, policy}` | the stored policy |
 | `DELETE /v1/admin/apps/{app}/policy?actor=` | | 204, back to `DEFAULT_POLICY` |
 | `GET /v1/admin/apps/{app}/stats?days=` | 1 to 400, default 30 | `{enabled, players_now, days, limited_players}`, see Statistics |
+| `GET /v1/admin/apps/{app}/steam` | | `{app, steam_app_id, updated_at, updated_by}`, never the key |
+| `PUT /v1/admin/apps/{app}/steam` | `{actor, steam_app_id, web_api_key}` | 204 |
+| `DELETE /v1/admin/apps/{app}/steam?actor=` | | 204, turns Steam login off |
 | `GET /v1/admin/bans?app=&target=&all=&limit=` | | active bans (`all=true` adds lifted/expired) |
 | `POST /v1/admin/bans` | `{scope, app?, target_kind, target, reason, author, expires_in_secs?}` | 201 + the ban |
 | `DELETE /v1/admin/bans/{id}?actor=` | | 204, lifts it |
@@ -114,9 +118,31 @@ Challenges are bound to the app, last 60 s and work once. The player ID is
 `device:` + the first 32 hex characters of `sha256(public_key)`. New devices
 are rate-limited per IP; logging in again with a known key is not.
 
+### Steam login
+
+1. Set `PUBLIC_URL` to the address your game uses for the lobby, and
+   `SECRETS_KEY` to a random string (`openssl rand -hex 32`).
+2. Create a publisher Web API key in Steamworks and store it for your app:
+
+   ```bash
+   curl -X PUT https://lobby.example.com/v1/admin/apps/my-app/steam \
+     -H "X-Admin-Token: $ADMIN_TOKEN" -H "Content-Type: application/json" \
+     -d '{"actor": "me", "steam_app_id": 480, "web_api_key": "…"}'
+   ```
+3. Call `lobby.login_steam()` in the game.
+
+`ticket` is the hex of a `GetAuthTicketForWebApi` ticket. Its identity must be
+the first 24 hex characters of `sha256("nodetunnel-steam-v1\n" + host)`, where
+`host` is the lowercase host of the lobby URL, with the port if the URL has
+one. If every login fails with "Steam did not accept the login", check that
+`PUBLIC_URL` has the same host as the URL in the game.
+
+Players are `steam:<SteamID64>` with trust `platform_owner`. To require
+Steam, set the app's policy to `"providers": ["steam"]`.
+
 ## Storage
 
 Devices and sessions live in SQLite (`DATABASE_URL`); session tokens are
-stored hashed. Relays and their rooms are kept in memory and rebuilt from
+stored hashed, Steam keys encrypted. Relays and their rooms are kept in memory and rebuilt from
 heartbeats, which relays send every 30 s and within a second of a room
 change.
