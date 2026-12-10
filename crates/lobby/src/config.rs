@@ -82,6 +82,20 @@ pub struct Config {
     #[serde(default)]
     pub analytics: bool,
 
+    /// The address games use for this lobby, e.g. `https://lobby.example.com`.
+    /// Steam login needs it: tickets are only valid for this host (steam.rs).
+    #[serde(default)]
+    pub public_url: String,
+
+    /// Encrypts the Steam keys in the database. Steam login needs it. Changing
+    /// it means entering the keys again.
+    #[serde(default)]
+    pub secrets_key: String,
+
+    /// Where the Steam Web API is. Only tests change it.
+    #[serde(default = "defaults::steam_api_url")]
+    pub steam_api_url: String,
+
     /// Read the client IP from `X-Forwarded-For`. Only behind a proxy you run.
     #[serde(default)]
     pub trust_proxy: bool,
@@ -117,6 +131,12 @@ impl Config {
         if self.ticket_ttl_secs == 0 || self.ticket_ttl_secs > 600 {
             return invalid("TICKET_TTL_SECS must be 1..=600; tickets are meant to be short-lived");
         }
+        if self.public_url.is_empty() != self.secrets_key.is_empty() {
+            return invalid("Steam login needs both PUBLIC_URL and SECRETS_KEY");
+        }
+        if !self.secrets_key.is_empty() {
+            crate::secrets::Secrets::new(&self.secrets_key).map_err(ConfigError::Invalid)?;
+        }
         self.parsed_default_policy().map_err(ConfigError::Invalid)?;
         if self.session_ttl_secs == 0 {
             return invalid("SESSION_TTL_SECS must be positive");
@@ -147,6 +167,7 @@ impl Config {
 }
 
 pub mod defaults {
+    pub fn steam_api_url() -> String { "https://partner.steam-api.com".into() }
     pub fn revocation_window_secs() -> u64 { 6 * 60 * 60 }
     pub fn bind_address() -> String { "0.0.0.0:8090".into() }
     pub fn database_url() -> String { "sqlite://lobby.db".into() }

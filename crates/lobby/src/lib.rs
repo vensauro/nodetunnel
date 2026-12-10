@@ -20,8 +20,10 @@ pub mod limiter;
 pub mod policy;
 pub mod relays;
 pub mod routes;
+pub mod secrets;
 pub mod state;
 pub mod stats;
+pub mod steam;
 pub mod store;
 
 pub use config::Config;
@@ -37,12 +39,14 @@ pub fn router(state: AppState) -> Router {
         .route("/health", get(|| async { "ok" }))
         .route("/v1/auth/device/challenge", post(routes::auth::device_challenge))
         .route("/v1/auth/device/login", post(routes::auth::device_login))
+        .route("/v1/auth/steam/login", post(routes::auth::steam_login))
         .route("/v1/auth/logout", post(routes::auth::logout))
         .route("/v1/rooms", get(routes::rooms::list).post(routes::rooms::create))
         .route("/v1/rooms/{code}/join", post(routes::rooms::join))
         .route("/v1/relays/heartbeat", post(routes::relays::heartbeat))
         .route("/v1/admin/apps/{app}/policy", get(routes::admin::get_policy).put(routes::admin::put_policy).delete(routes::admin::delete_policy))
         .route("/v1/admin/apps/{app}/stats", get(routes::admin::stats))
+        .route("/v1/admin/apps/{app}/steam", get(routes::admin::get_steam).put(routes::admin::put_steam).delete(routes::admin::delete_steam))
         .route("/v1/admin/bans", get(routes::admin::list_bans).post(routes::admin::create_ban))
         .route("/v1/admin/bans/{id}", delete(routes::admin::lift_ban))
         .route("/v1/admin/audit", get(routes::admin::audit))

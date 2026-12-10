@@ -18,6 +18,8 @@ use crate::device::Challenges;
 use crate::error::{ApiError, ApiResult};
 use crate::limiter::RateLimiter;
 use crate::relays::Relays;
+use crate::secrets::Secrets;
+use crate::steam::Steam;
 use crate::store::{Session, Store};
 
 pub struct State {
@@ -33,6 +35,13 @@ pub struct State {
     /// Host tickets per player per hour; the limit comes from the app policy.
     pub rooms_per_player: RateLimiter,
     pub default_policy: AppPolicy,
+    /// `None` when Steam login isn't set up on this lobby.
+    pub steam: Option<SteamLogin>,
+}
+
+pub struct SteamLogin {
+    pub api: Steam,
+    pub secrets: Secrets,
 }
 
 pub type AppState = Arc<State>;
@@ -46,6 +55,14 @@ impl State {
             rand::random::<[u8; 32]>().to_vec()
         } else {
             config.challenge_secret.as_bytes().to_vec()
+        };
+        let steam = if config.secrets_key.is_empty() {
+            None
+        } else {
+            Some(SteamLogin {
+                api: Steam::new(&config.steam_api_url, &config.public_url)?,
+                secrets: Secrets::new(&config.secrets_key)?,
+            })
         };
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(3))
@@ -62,6 +79,7 @@ impl State {
             tickets_per_player: RateLimiter::new(config.tickets_per_player_per_minute, Duration::from_secs(60)),
             rooms_per_player: RateLimiter::new(u32::MAX, Duration::from_secs(3600)),
             default_policy,
+            steam,
             store,
             config,
         })
