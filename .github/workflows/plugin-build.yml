@@ -6,8 +6,9 @@ on:
     tags:
       - 'v*'
     paths: [ 'crates/godot-plugin/**', 'crates/protocol/**', 'addons/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/plugin-build.yml' ]
+  # No path filter: `dev` requires these builds, and a required check that
+  # never starts blocks the merge.
   pull_request:
-    paths: [ 'crates/godot-plugin/**', 'crates/protocol/**', 'addons/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/plugin-build.yml' ]
   workflow_dispatch:
 
 permissions:
