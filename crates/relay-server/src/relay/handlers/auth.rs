@@ -1,10 +1,14 @@
+use std::net::SocketAddr;
 use std::time::Instant;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use crate::config::auth::AuthSettings;
 use crate::config::loader::Config;
 use nodetunnel_protocol::packet::Packet;
+use nodetunnel_protocol::secure::{self, Hello, SecureSession};
+use nodetunnel_ticket::{RelayKey, Ticket};
 use crate::relay::apps::Apps;
 use crate::relay::clients::{ClientState, Clients, Player};
+use crate::relay::handlers::disconnect::DisconnectHandler;
 use crate::relay::replay::ReplayCache;
 use crate::relay::revocations::Revocations;
 use crate::relay::server::ban_message;
@@ -26,12 +30,30 @@ fn client_safe_error(msg: &str) -> String {
 /// Everything the relay keeps to decide who may connect.
 pub struct AuthState {
     pub settings: AuthSettings,
+    /// Opens the session keys in tickets. New on every start.
+    pub relay_key: RelayKey,
     pub whitelist: Whitelist,
     pub replay: ReplayCache,
     /// `BANNED_IPS`: refused before any other check.
     pub banned_ips: Vec<ipnet::IpNet>,
     /// Players the lobby banned, from heartbeat replies.
     pub revoked: Revocations,
+}
+
+/// Why a hello got no session.
+struct Refusal {
+    /// Empty if unknown.
+    app: String,
+    /// What it is counted under.
+    label: &'static str,
+    /// `secure::REFUSED_*`, sent to the client.
+    reason: u8,
+}
+
+impl Refusal {
+    fn new(app: &str, label: &'static str, reason: u8) -> Self {
+        Self { app: app.to_string(), label, reason }
+    }
 }
 
 pub struct AuthHandler<'a> {
@@ -129,15 +151,74 @@ impl<'a> AuthHandler<'a> {
         }
     }
 
+    /// Opens an encrypted session if the hello has a good ticket and proves the
+    /// client knows its session key. `AUTHENTICATE_TICKET` follows inside it,
+    /// so the remaining checks can answer over the encrypted connection.
+    pub async fn handle_hello(&mut self, addr: SocketAddr, datagram: &[u8]) {
+        let Some(hello) = Hello::parse(datagram) else { return };
+        let existing = self.udp.connection_manager.get_by_addr(addr).map(|s| (s.id, s.secure.is_some()));
+        // Opened by an earlier copy of this hello, or still in use. The client
+        // sends again, and that one goes to the session or finds it timed out.
+        if matches!(existing, Some((_, true))) {
+            return;
+        }
+
+        match self.check_hello(&hello, datagram) {
+            Ok((ticket, session, packet)) => {
+                // Anyone can fake an unencrypted session, so it doesn't block this one.
+                if let Some((old, _)) = existing {
+                    self.udp.remove_client(&old);
+                    DisconnectHandler::new(self.udp, self.clients, self.apps)
+                        .handle_disconnect(old, "replaced").await;
+                }
+                let id = self.udp.accept_hello(addr, session, &packet).await;
+                self.clients.create(id);
+                if let Some(client) = self.clients.get_mut(id) {
+                    client.hello_ticket = Some(ticket);
+                }
+            }
+            Err(Refusal { app, label, reason }) => {
+                debug!("refusing an encrypted connection from {}: {}", addr, label);
+                self.apps.usage_mut(&app).reject(label);
+                self.udp.refuse_hello(addr, &hello.random, reason).await;
+            }
+        }
+    }
+
+    fn check_hello(&mut self, hello: &Hello<'_>, datagram: &[u8]) -> Result<(Ticket, SecureSession, Vec<u8>), Refusal> {
+        let Some(verifier) = &self.auth.settings.verifier else {
+            return Err(Refusal::new("", "ticket_unsupported", secure::REFUSED_NO_TICKETS));
+        };
+        let invalid = || Refusal::new("", "ticket_invalid", secure::REFUSED_INVALID);
+        let ticket = verifier.verify(hello.ticket).map_err(|_| invalid())?;
+        let key = self.auth.relay_key.session_key(&ticket).map_err(|_| invalid())?;
+        let (session, packet) = SecureSession::accept(&key, hello, datagram).ok_or_else(invalid)?;
+
+        self.apps.get_or_create(&ticket.app);
+        // Before the ticket is used up, so the client can retry with it.
+        if self.clients.player_count() >= MAX_PLAYERS || self.udp.connection_manager.is_full() {
+            return Err(Refusal::new(&ticket.app, "full", secure::REFUSED_FULL));
+        }
+        // Must come before the session exists: see `SecureSession::accept`.
+        if !self.auth.replay.first_use(&ticket.id, ticket.expires_at) {
+            return Err(Refusal::new(&ticket.app, "ticket_reused", secure::REFUSED_USED));
+        }
+        Ok((ticket, session, packet))
+    }
+
     /// `AUTHENTICATE_TICKET { ticket }`, accepted in `ticket` mode.
-    /// The signature, expiry and audience are checked offline.
+    /// The signature, expiry and audience are checked offline. On an encrypted
+    /// connection the ticket came with the hello and the one here is empty.
     pub async fn authenticate_ticket(&mut self, sender_id: u64, ticket: &[u8], version: &str) {
         let Some(verifier) = &self.auth.settings.verifier else {
             self.reject(sender_id, "", "ticket_unsupported", "This relay does not accept tickets").await;
             return;
         };
 
-        let ticket = match verifier.verify(ticket) {
+        let from_hello = self.clients.get(sender_id).and_then(|c| c.hello_ticket.clone());
+        let encrypted = from_hello.is_some();
+
+        let ticket = match from_hello.map_or_else(|| verifier.verify(ticket), Ok) {
             Ok(ticket) => ticket,
             Err(e) => {
                 info!("rejecting ticket from {}: {}", sender_id, e);
@@ -148,6 +229,13 @@ impl<'a> AuthHandler<'a> {
 
         // The issuer vouches for the app, so rejections from here on count for it.
         self.apps.get_or_create(&ticket.app);
+
+        // Someone reading the network could have copied it before its owner's
+        // packet arrived. Encrypted, it is useless without the session key.
+        if ticket.sealed_key.is_some() && !encrypted {
+            self.reject(sender_id, &ticket.app, "unencrypted", "Pass the lobby's session_key to connect_with_ticket").await;
+            return;
+        }
 
         if !self.precheck(sender_id, &ticket.app, version).await {
             return;
@@ -162,7 +250,7 @@ impl<'a> AuthHandler<'a> {
 
         // Only after the other checks, so a client rejected for being over
         // the cap can retry with the same ticket.
-        if !self.auth.replay.first_use(&ticket.id, ticket.expires_at) {
+        if !encrypted && !self.auth.replay.first_use(&ticket.id, ticket.expires_at) {
             warn!("rejecting {}: ticket {} was already used", sender_id, ticket.id);
             self.reject(sender_id, &ticket.app, "ticket_reused", "Ticket was already used").await;
             return;

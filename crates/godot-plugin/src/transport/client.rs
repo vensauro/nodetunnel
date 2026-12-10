@@ -1,9 +1,19 @@
+use std::borrow::Cow;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
+use nodetunnel_protocol::secure::{self, SecureSession, SessionKey};
 use paperudp::channel::DecodeResult;
 use paperudp::packet::PacketType;
 use crate::transport::common::Channel;
+
+/// Encryption of one connection. See `nodetunnel_protocol::secure`.
+struct Encryption {
+    session: SecureSession,
+    ticket: Vec<u8>,
+    /// Until the relay answers, every datagram carries the ticket.
+    answered: bool,
+}
 
 pub struct ClientTransport {
     socket: UdpSocket,
@@ -13,15 +23,22 @@ pub struct ClientTransport {
     pending_sends: Vec<Vec<u8>>,
     last_resend_check: Instant,
     connected: bool,
+    /// When set, nothing is sent or accepted unencrypted.
+    encryption: Option<Encryption>,
+    /// The relay refused the connection; nothing more is sent.
+    refused: bool,
 }
 
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
     PacketReceived { data: Vec<u8>, channel: Channel },
+    /// `secure::REFUSED_*`.
+    Refused { reason: u8 },
 }
 
 impl ClientTransport {
-    pub fn new(server_addr: SocketAddr) -> Result<Self, std::io::Error> {
+    /// `encryption` is a ticket and its session key.
+    pub fn new(server_addr: SocketAddr, encryption: Option<(Vec<u8>, SessionKey)>) -> Result<Self, std::io::Error> {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.set_nonblocking(true)?;
 
@@ -33,6 +50,12 @@ impl ClientTransport {
             pending_sends: Vec::new(),
             last_resend_check: Instant::now(),
             connected: true,
+            encryption: encryption.map(|(ticket, key)| Encryption {
+                session: SecureSession::client(&key),
+                ticket,
+                answered: false,
+            }),
+            refused: false,
         })
     }
 
@@ -51,7 +74,8 @@ impl ClientTransport {
             match self.socket.recv_from(&mut buf) {
                 Ok((len, _addr)) => {
                     if len == 0 { continue; }
-                    let res = self.channel.decode(&buf[..len]);
+                    let Some(packet) = self.unseal(&buf[..len]) else { continue };
+                    let res = self.channel.decode(&packet);
 
                     match res {
                         DecodeResult::Unreliable { payload } => {
@@ -86,6 +110,25 @@ impl ClientTransport {
         std::mem::take(&mut self.pending_events)
     }
 
+    /// The paperudp packet in a datagram from the relay.
+    fn unseal<'d>(&mut self, datagram: &'d [u8]) -> Option<Cow<'d, [u8]>> {
+        let Some(encryption) = &mut self.encryption else {
+            return Some(Cow::Borrowed(datagram));
+        };
+        if let Some(packet) = encryption.session.open(datagram) {
+            encryption.answered = true;
+            return Some(Cow::Owned(packet));
+        }
+        // Refusals are not authenticated, so they count only before an answer.
+        if !encryption.answered && !self.refused {
+            let reason = secure::parse_refused(datagram, encryption.session.random())?;
+            self.refused = true;
+            self.pending_sends.clear();
+            self.pending_events.push(ClientEvent::Refused { reason });
+        }
+        None
+    }
+
     pub fn send(&mut self, data: Vec<u8>, channel: Channel) -> Result<(), std::io::Error> {
         let packet = match channel {
             Channel::Reliable => {
@@ -110,6 +153,14 @@ impl ClientTransport {
     }
 
     fn try_send_packet(&mut self, packet: Vec<u8>) -> Result<(), std::io::Error> {
+        if self.refused {
+            return Ok(());
+        }
+        let packet = match &mut self.encryption {
+            Some(e) if e.answered => e.session.seal(&packet),
+            Some(e) => e.session.seal_hello(&e.ticket, &packet),
+            None => packet,
+        };
         match self.socket.send_to(&packet, self.server_addr) {
             Ok(_) => Ok(()),
             Err(e) if e.kind() == ErrorKind::WouldBlock => {

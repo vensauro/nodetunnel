@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.22"
+orion.workspace = true
 pasetors = { version = "0.8.1", features = ["paserk"] }
 rand = "0.9"
 serde = { version = "1.0.229", features = ["derive"] }

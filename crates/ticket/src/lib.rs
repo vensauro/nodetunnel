@@ -6,6 +6,8 @@
 //! so the client never holds a key and cannot forge or alter a ticket.
 //! See `docs/design/player-auth.md`.
 
+mod relay_key;
+
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -20,7 +22,10 @@ use thiserror::Error;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-/// Largest ticket the protocol carries. A typical ticket is ~350 bytes.
+pub use relay_key::{RelayKey, RelayPublicKey, SessionKey};
+
+/// Largest ticket the protocol carries. A typical ticket is ~350 bytes, or
+/// ~600 with a session key.
 pub const MAX_TICKET_LEN: usize = 1024;
 
 /// Binds signatures to this use, so a PASETO token signed with the same key
@@ -44,6 +49,8 @@ pub enum TicketError {
     BadClaim(&'static str),
     #[error("invalid key: {0}")]
     BadKey(String),
+    #[error("ticket has no session key for this relay")]
+    NoSessionKey,
     #[error("signing failed: {0}")]
     Signing(String),
 }
@@ -177,6 +184,10 @@ pub struct Ticket {
     pub id: String,
     /// Unix seconds.
     pub expires_at: i64,
+    /// The session key, readable only with the relay's key. A ticket that has
+    /// one must not be accepted on an unencrypted connection: anyone could
+    /// have copied it from the network.
+    pub sealed_key: Option<String>,
 }
 
 fn valid_name(s: &str) -> bool {
@@ -221,6 +232,19 @@ impl SigningKey {
     }
 
     pub fn sign(&self, req: &TicketRequest) -> Result<String, TicketError> {
+        self.sign_token(req, &random_id(), None)
+    }
+
+    /// Signs a ticket for an encrypted connection. Give the session key to the
+    /// player together with the ticket, over HTTPS.
+    pub fn sign_encrypted(&self, req: &TicketRequest, relay: &RelayPublicKey) -> Result<(String, SessionKey), TicketError> {
+        let id = random_id();
+        let key: SessionKey = rand::random();
+        let sealed = relay.seal(&key, &id)?;
+        Ok((self.sign_token(req, &id, Some(&sealed))?, key))
+    }
+
+    fn sign_token(&self, req: &TicketRequest, id: &str, sealed_key: Option<&str>) -> Result<String, TicketError> {
         if !valid_name(&req.app) {
             return Err(TicketError::BadClaim("app"));
         }
@@ -230,11 +254,14 @@ impl SigningKey {
         claims.issuer(&self.issuer).map_err(sign_err)?;
         claims.audience(&req.audience).map_err(sign_err)?;
         claims.subject(&req.player).map_err(sign_err)?;
-        claims.token_identifier(&random_id()).map_err(sign_err)?;
+        claims.token_identifier(id).map_err(sign_err)?;
         claims.add_additional("app", req.app.as_str()).map_err(sign_err)?;
         claims.add_additional("trust", req.trust.as_str()).map_err(sign_err)?;
         if let Some(room) = req.room.claim() {
             claims.add_additional("room", room).map_err(sign_err)?;
+        }
+        if let Some(key) = sealed_key {
+            claims.add_additional("key", key).map_err(sign_err)?;
         }
         if !req.limits.is_empty() {
             let lim = serde_json::to_value(&req.limits).map_err(|e| TicketError::Signing(e.to_string()))?;
@@ -332,6 +359,11 @@ impl Verifier {
         let expires_at = OffsetDateTime::parse(str_claim("exp")?, &Rfc3339)
             .map_err(|_| TicketError::BadClaim("exp"))?
             .unix_timestamp();
+        // A `key` of the wrong type must not turn into "no key".
+        let sealed_key = match claims.get_claim("key") {
+            None => None,
+            Some(v) => Some(v.as_str().ok_or(TicketError::BadClaim("key"))?.to_string()),
+        };
 
         Ok(Ticket {
             issuer: issuer.to_string(),
@@ -342,6 +374,7 @@ impl Verifier {
             limits,
             id: str_claim("jti")?.to_string(),
             expires_at,
+            sealed_key,
         })
     }
 }
@@ -408,6 +441,34 @@ mod tests {
         let plain = verifier.verify(key.sign(&request(RoomGrant::Any)).unwrap().as_bytes()).unwrap();
         assert!(plain.limits.is_empty());
         assert!(plain.limits.allows_hosting(true));
+    }
+
+    #[test]
+    fn only_the_relay_can_read_the_session_key() {
+        let (key, verifier) = setup();
+        let relay = RelayKey::generate().unwrap();
+        let public = RelayPublicKey::parse(&relay.public_key()).unwrap();
+        let mut req = request(RoomGrant::Create);
+        req.player = format!("device:{}", "a".repeat(32));
+        let (token, session_key) = key.sign_encrypted(&req, &public).unwrap();
+        assert!(token.len() < 640, "ticket is {} bytes", token.len());
+
+        let ticket = verifier.verify(token.as_bytes()).unwrap();
+        assert_eq!(relay.session_key(&ticket).unwrap(), session_key);
+        assert!(RelayKey::generate().unwrap().session_key(&ticket).is_err(), "another relay, or the same one restarted");
+
+        // A sealed key can't be moved into another ticket.
+        let mut moved = verifier.verify(key.sign(&req).unwrap().as_bytes()).unwrap();
+        assert!(relay.session_key(&moved).is_err());
+        moved.sealed_key = ticket.sealed_key;
+        assert!(relay.session_key(&moved).is_err());
+    }
+
+    #[test]
+    fn bad_relay_keys_are_refused() {
+        for bad in ["", "abc", "!!", &"A".repeat(200)] {
+            assert!(RelayPublicKey::parse(bad).is_err());
+        }
     }
 
     #[test]

@@ -1,6 +1,8 @@
 use tokio::net::UdpSocket;
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
+use nodetunnel_protocol::secure::{self, Hello, SecureSession};
 use paperudp::channel::DecodeResult;
 use paperudp::packet::PacketType;
 use tracing::{debug, error, warn};
@@ -11,12 +13,19 @@ use super::common::{ServerEvent, TrafficClass, TransferChannel};
 
 const MAX_RELIABLE_SEND_BYTES: usize = 16 * 1024;
 
+/// New encrypted connections looked at per second. Each costs a signature
+/// check, so a flood of fake ones must not take all the CPU. Clients retry.
+const MAX_HELLOS_PER_SEC: u64 = 500;
+
 const DAY: Duration = Duration::from_hours(24);
 
 pub struct PaperInterface {
     pub(crate) socket: UdpSocket,
     pub(crate) connection_manager: ConnectionManager,
     pending_events: Vec<ServerEvent>,
+    /// Ignore unencrypted packets.
+    pub(crate) require_encryption: bool,
+    hellos: BandwidthLimiter,
 
     global_traffic: BandwidthLimiter,
     // Daily egress is bounded by the sum of the two.
@@ -38,6 +47,8 @@ impl PaperInterface {
             socket,
             connection_manager: ConnectionManager::new(limits),
             pending_events: Vec::new(),
+            require_encryption: false,
+            hellos: BandwidthLimiter::per_window(MAX_HELLOS_PER_SEC, Duration::from_secs(1), now),
             global_traffic: BandwidthLimiter::per_second(
                 limits.global_bytes_per_sec,
                 limits.interval,
@@ -51,6 +62,11 @@ impl PaperInterface {
     }
 
     pub async fn recv_events(&mut self) -> Result<Vec<ServerEvent>, UdpError> {
+        // Left by `accept_hello`.
+        if !self.pending_events.is_empty() {
+            return Ok(std::mem::take(&mut self.pending_events));
+        }
+
         let mut buf = [0u8; 65535];
 
         loop {
@@ -61,56 +77,8 @@ impl PaperInterface {
                     Ok((len, addr)) => {
                         if len == 0 { continue; }
 
-                        let (session_id, session_addr, res) = {
-                            let Some((session, is_new)) = self.connection_manager.get_or_create(addr) else {
-                                continue;
-                            };
-
-                            if is_new {
-                                self.pending_events.push(ServerEvent::ClientConnected {
-                                    client_id: session.id
-                                })
-                            }
-
-                            session.last_heard_from = Instant::now();
-                            let res = session.channel.decode(&buf[..len]);
-                            (session.id, session.addr, res)
-                        };
-
-                        match res {
-                            DecodeResult::Unreliable { payload } => {
-                                for p in payload {
-                                    if p == [3u8] { continue; }
-                                    self.pending_events.push(ServerEvent::PacketReceived {
-                                        client_id: session_id,
-                                        data: p,
-                                        channel: TransferChannel::Unreliable,
-                                    });
-                                }
-                            }
-                            DecodeResult::Reliable { payload, ack_packet, .. } => {
-                                for p in payload {
-                                    self.pending_events.push(ServerEvent::PacketReceived {
-                                        client_id: session_id,
-                                        data: p,
-                                        channel: TransferChannel::Reliable,
-                                    });
-                                }
-
-                                if let Some(ack) = ack_packet {
-                                    if self.charge_control(ack.len(), Instant::now())
-                                        && let Err(e) = self.socket.send_to(ack.as_slice(), session_addr).await
-                                    {
-                                        warn!("failed to send ack to {}: {}", session_addr, e);
-                                    }
-                                }
-                            }
-                            DecodeResult::Ack { .. } => {}
-                            DecodeResult::None => {
-                                debug!("unknown packet: {:?}", &buf[..len]);
-                                self.remove_client(&session_id);
-                                self.pending_events.push(ServerEvent::ClientRemoved { client_id: session_id });
-                            }
+                        if let Some((session_id, packet)) = self.unwrap_datagram(addr, &buf[..len]) {
+                            self.handle_packet(session_id, &packet).await;
                         }
                     }
 
@@ -129,6 +97,105 @@ impl PaperInterface {
             if !self.pending_events.is_empty() {
                 return Ok(std::mem::take(&mut self.pending_events));
             }
+        }
+    }
+
+    /// The session a datagram belongs to and the paperudp packet in it. `None`
+    /// if there is nothing more to do.
+    fn unwrap_datagram<'d>(&mut self, addr: SocketAddr, datagram: &'d [u8]) -> Option<(u64, Cow<'d, [u8]>)> {
+        let kind = *datagram.first()?;
+        let secure_session = self.connection_manager.get_by_addr(addr).filter(|s| s.secure.is_some());
+
+        if let Some(session) = secure_session {
+            // Anyone can send from a faked address, so what doesn't decrypt is
+            // dropped without touching the session.
+            let packet = session.secure.as_mut()?.open(datagram)?;
+            session.last_heard_from = Instant::now();
+            return Some((session.id, Cow::Owned(packet)));
+        }
+
+        match kind {
+            secure::HELLO => {
+                let now = Instant::now();
+                if Hello::parse(datagram).is_some() && self.hellos.would_fit(1, now) {
+                    self.hellos.consume(1, now);
+                    self.pending_events.push(ServerEvent::Hello { addr, datagram: datagram.to_vec() });
+                }
+                return None;
+            }
+            // For a session that is gone.
+            secure::SEALED | secure::REFUSED => return None,
+            _ if self.require_encryption => return None,
+            _ => {}
+        }
+
+        let (session, is_new) = self.connection_manager.get_or_create(addr)?;
+        session.last_heard_from = Instant::now();
+        let id = session.id;
+        if is_new {
+            self.pending_events.push(ServerEvent::ClientConnected { client_id: id });
+        }
+        Some((id, Cow::Borrowed(datagram)))
+    }
+
+    async fn handle_packet(&mut self, session_id: u64, packet: &[u8]) {
+        let Some(session) = self.connection_manager.get_by_id(&session_id) else { return };
+
+        match session.channel.decode(packet) {
+            DecodeResult::Unreliable { payload } => {
+                for p in payload {
+                    if p == [3u8] { continue; }
+                    self.pending_events.push(ServerEvent::PacketReceived {
+                        client_id: session_id,
+                        data: p,
+                        channel: TransferChannel::Unreliable,
+                    });
+                }
+            }
+            DecodeResult::Reliable { payload, ack_packet, .. } => {
+                let ack = ack_packet.map(|ack| (session.seal(ack), session.addr));
+                for p in payload {
+                    self.pending_events.push(ServerEvent::PacketReceived {
+                        client_id: session_id,
+                        data: p,
+                        channel: TransferChannel::Reliable,
+                    });
+                }
+
+                if let Some((ack, addr)) = ack
+                    && self.charge_control(ack.len(), Instant::now())
+                    && let Err(e) = self.socket.send_to(&ack, addr).await
+                {
+                    warn!("failed to send ack to {}: {}", addr, e);
+                }
+            }
+            DecodeResult::Ack { .. } => {}
+            DecodeResult::None => {
+                debug!("unknown packet: {:?}", packet);
+                self.remove_client(&session_id);
+                self.pending_events.push(ServerEvent::ClientRemoved { client_id: session_id });
+            }
+        }
+    }
+
+    /// Opens an encrypted session, whose ticket the caller has checked, and
+    /// queues the packet that came with the hello. Returns the client ID.
+    pub async fn accept_hello(&mut self, addr: SocketAddr, secure: SecureSession, packet: &[u8]) -> u64 {
+        let session = self.connection_manager.create_session(addr);
+        session.secure = Some(secure);
+        let id = session.id;
+        self.handle_packet(id, packet).await;
+        id
+    }
+
+    /// Answers a hello that gets no session. The answer is shorter than any
+    /// hello, so it is useless for amplification.
+    pub async fn refuse_hello(&mut self, addr: SocketAddr, random: &secure::Random, reason: u8) {
+        let datagram = secure::refused(random, reason);
+        if self.charge_control(datagram.len(), Instant::now())
+            && let Err(e) = self.socket.send_to(&datagram, addr).await
+        {
+            debug!("failed to refuse {}: {}", addr, e);
         }
     }
 
@@ -154,7 +221,8 @@ impl PaperInterface {
         }
 
         let now = Instant::now();
-        let charge = data.len() as u64 + WIRE_OVERHEAD_ESTIMATE;
+        let seal_overhead = self.connection_manager.get_by_id(&target).map_or(0, |s| s.seal_overhead());
+        let charge = data.len() as u64 + WIRE_OVERHEAD_ESTIMATE + seal_overhead;
         let is_unreliable = matches!(channel, TransferChannel::Unreliable);
 
         if !self.global_traffic.would_fit(charge, now) {
@@ -207,7 +275,8 @@ impl PaperInterface {
                     PacketType::ReliableOrdered
                 };
 
-                Some((session.channel.encode(&data, packet_type), session.addr))
+                let packet = session.channel.encode(&data, packet_type);
+                Some((session.seal(packet), session.addr))
             } else {
                 // Unreliable loss is normal under load.
                 if !is_unreliable {

@@ -16,6 +16,11 @@ pub struct Config {
     #[serde(default = "defaults::empty_list")]
     pub ticket_issuers: Vec<String>,
 
+    /// Ignore every unencrypted packet. Needs `ticket` as the only mode, and a
+    /// lobby that gets this relay's heartbeats.
+    #[serde(default)]
+    pub require_encryption: bool,
+
     #[serde(default = "defaults::whitelist")]
     pub whitelist: Vec<String>,
 
@@ -144,7 +149,19 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
         )));
     }
 
-    config.auth_settings()?;
+    let modes = config.auth_settings()?.modes;
+    if config.require_encryption {
+        if modes.accepts_app_id() || !modes.ticket {
+            return Err(ConfigError::Invalid(
+                "require_encryption needs auth_modes=ticket: only tickets carry encryption keys".into(),
+            ));
+        }
+        if config.heartbeat_endpoint.is_empty() {
+            return Err(ConfigError::Invalid(
+                "require_encryption needs heartbeat_endpoint: that is how the lobby gets this relay's key".into(),
+            ));
+        }
+    }
     config.banned_ip_nets()?;
 
     if !(1..=300).contains(&config.heartbeat_interval_secs) {
@@ -196,6 +213,7 @@ mod tests {
             auth_modes: defaults::auth_modes(),
             banned_ips: defaults::empty_list(),
             ticket_issuers: defaults::empty_list(),
+            require_encryption: false,
             whitelist: defaults::whitelist(),
             allowed_versions: defaults::allowed_versions(),
             remote_whitelist_endpoint: defaults::empty_string(),
@@ -218,6 +236,26 @@ mod tests {
     #[test]
     fn defaults_are_valid() {
         assert!(validate(&valid()).is_ok());
+    }
+
+    #[test]
+    fn requiring_encryption_needs_tickets_and_a_lobby() {
+        let (_, public) = nodetunnel_ticket::generate_keypair().unwrap();
+        let mut config = valid();
+        config.require_encryption = true;
+        config.heartbeat_endpoint = "https://lobby.example/v1/relays/heartbeat".into();
+        assert!(validate(&config).is_err(), "app_id mode");
+
+        config.relay_id = "relay-1".into();
+        config.ticket_issuers = vec![format!("lobby:{public}")];
+        config.auth_modes = vec!["ticket".into(), "open".into()];
+        assert!(validate(&config).is_err(), "open too");
+
+        config.auth_modes = vec!["ticket".into()];
+        assert!(validate(&config).is_ok());
+
+        config.heartbeat_endpoint = String::new();
+        assert!(validate(&config).is_err(), "no lobby");
     }
 
     #[test]

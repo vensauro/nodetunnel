@@ -24,7 +24,16 @@ HEARTBEAT_TOKEN=<the lobby's RELAY_TOKEN>
 ```
 
 [docker-compose.yml](docker-compose.yml) runs a lobby and a relay that trusts it.
-Put the lobby behind TLS; sessions are bearer tokens.
+Put the lobby behind TLS: sessions are bearer tokens, and the keys that encrypt
+game traffic pass through it.
+
+### Encryption
+
+Relays in `ticket` mode send a public key with their heartbeats. The lobby then
+returns a `session_key` with each ticket, and the connection to the relay is
+encrypted with it. There is nothing to set up. `session_key` is empty for relays
+whose heartbeats the lobby doesn't get (only listed in `RELAYS`) and for older
+relays; those connections are not encrypted.
 
 ## API
 
@@ -38,7 +47,7 @@ take `Authorization: Bearer <session>`.
 | `POST /v1/auth/steam/login` | `{app, ticket}` | same, see Steam login |
 | `POST /v1/auth/logout` 🔒 | | 204 |
 | `GET /v1/rooms` 🔒 | | `{rooms: [{code, metadata, players, relay_id}]}` (public rooms of the session's app) |
-| `POST /v1/rooms` 🔒 | | `{relay_id, relay_address, ticket, expires_in}`: host a new room |
+| `POST /v1/rooms` 🔒 | | `{relay_id, relay_address, ticket, session_key, expires_in}`: host a new room |
 | `POST /v1/rooms/{code}/join` 🔒 | | same, to join room `code` |
 | `POST /v1/relays/heartbeat` | relay heartbeat, `X-Relay-Token` | `{revoked: [{player, app, reason}]}`: player bans for the relay to apply |
 | `GET /health` | | `ok` |

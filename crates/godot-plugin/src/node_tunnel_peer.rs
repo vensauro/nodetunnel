@@ -1,6 +1,8 @@
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use godot::builtin::{Array, Callable, GString, PackedByteArray, VarDictionary, Variant};
 use godot::prelude::{godot_api, GodotClass};
 use godot::classes::{IMultiplayerPeerExtension, MultiplayerPeerExtension};
@@ -8,6 +10,7 @@ use godot::classes::multiplayer_peer::{ConnectionStatus, TransferMode};
 use godot::global::{godot_error, godot_warn, Error};
 use godot::meta::ToGodot;
 use godot::obj::{Base, WithUserSignals};
+use nodetunnel_protocol::secure::SessionKey;
 use nodetunnel_protocol::serialize::{MAX_STRING_LEN, MAX_TICKET_LEN};
 use crate::relay_client::client::RelayClient;
 use crate::relay_client::events::RelayEvent;
@@ -35,7 +38,7 @@ struct GamePacket {
 /// What the client proves to the relay when it connects.
 enum Credential {
     AppId(String),
-    Ticket(Vec<u8>),
+    Ticket { ticket: Vec<u8>, session_key: Option<SessionKey> },
 }
 
 #[derive(GodotClass)]
@@ -106,16 +109,37 @@ impl NodeTunnelPeer {
     /// Connects to a relay that requires tickets, using a [param ticket] from
     /// your lobby (a [code]v4.public.…[/code] string). A ticket names the relay
     /// it is for and works once, so get a fresh one for each connection.
+    /// Pass the [param session_key] that came with the ticket to encrypt the
+    /// connection. Relays refuse such a ticket without it. Leave it empty if the
+    /// lobby gave none.
     /// See [signal NodeTunnelPeer.authenticated].
     #[func]
-    fn connect_with_ticket(&mut self, relay_address: String, ticket: String) -> Error {
+    fn connect_with_ticket(
+        &mut self,
+        relay_address: String,
+        ticket: String,
+        #[opt(default="")] session_key: GString,
+    ) -> Error {
         let ticket = ticket.trim().as_bytes().to_vec();
         if ticket.is_empty() || ticket.len() > MAX_TICKET_LEN {
             godot_error!("[NodeTunnel] ticket is {} bytes; it must be 1 to {}", ticket.len(), MAX_TICKET_LEN);
             return Error::from(Error::ERR_INVALID_PARAMETER);
         }
 
-        self.connect(&relay_address, Credential::Ticket(ticket))
+        let session_key = session_key.to_string();
+        let session_key = match session_key.trim() {
+            "" => None,
+            key => match URL_SAFE_NO_PAD.decode(key).ok().and_then(|k| SessionKey::try_from(k).ok()) {
+                Some(key) => Some(key),
+                // Never fall back to an unencrypted connection.
+                None => {
+                    godot_error!("[NodeTunnel] session_key is not valid; pass it exactly as the lobby returned it");
+                    return Error::from(Error::ERR_INVALID_PARAMETER);
+                }
+            },
+        };
+
+        self.connect(&relay_address, Credential::Ticket { ticket, session_key })
     }
 
     fn connect(&mut self, relay_address: &str, credential: Credential) -> Error {
@@ -139,7 +163,11 @@ impl NodeTunnelPeer {
             }
         };
 
-        let transport = match ClientTransport::new(socket_addr) {
+        let encryption = match &self.credential {
+            Credential::Ticket { ticket, session_key: Some(key) } => Some((ticket.clone(), *key)),
+            _ => None,
+        };
+        let transport = match ClientTransport::new(socket_addr, encryption) {
             Ok(t) => t,
             Err(e) => {
                 godot_error!("[NodeTunnel] Failed to create transport: {}", e);
@@ -269,7 +297,8 @@ impl NodeTunnelPeer {
             RelayEvent::ConnectedToServer => {
                 let sent = match &self.credential {
                     Credential::AppId(app_id) => self.relay_client.req_auth(app_id.clone()),
-                    Credential::Ticket(ticket) => self.relay_client.req_auth_ticket(ticket.clone()),
+                    Credential::Ticket { session_key: Some(_), .. } => self.relay_client.req_auth_ticket(vec![]),
+                    Credential::Ticket { ticket, .. } => self.relay_client.req_auth_ticket(ticket.clone()),
                 };
                 match sent {
                     Err(e) => {

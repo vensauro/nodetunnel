@@ -9,7 +9,7 @@ extends RefCounted
 ## if not await lobby.login_device():
 ##     return
 ## var room := await lobby.create_room()
-## peer.connect_with_ticket(room.relay_address, room.ticket)
+## peer.connect_with_ticket(room.relay_address, room.ticket, room.session_key)
 ## await peer.authenticated
 ## peer.host_room(true, "My Game")
 ## [/codeblock]
@@ -121,8 +121,9 @@ func list_rooms() -> Array:
 	return res.body.get("rooms", []) if res.ok else []
 
 
-## A ticket to host a new room. Returns [code]{relay_address, ticket, relay_id}[/code],
-## or an empty dictionary. Connect with [method NodeTunnelPeer.connect_with_ticket],
+## A ticket to host a new room. Returns
+## [code]{relay_address, ticket, session_key, relay_id}[/code], or an empty
+## dictionary. Pass the first three to [method NodeTunnelPeer.connect_with_ticket],
 ## then call [method NodeTunnelPeer.host_room].
 func create_room() -> Dictionary:
 	var res := await _request(HTTPClient.METHOD_POST, "/v1/rooms")

@@ -3,6 +3,7 @@ use std::time::Instant;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::Json;
+use nodetunnel_ticket::RelayPublicKey;
 use serde::Serialize;
 use tracing::debug;
 
@@ -46,10 +47,13 @@ pub async fn heartbeat(
     if hb.relay_id.is_empty() || hb.relay_id.len() > MAX_RELAY_ID_LEN {
         return Err(ApiError::BadRequest("Invalid relay_id".into()));
     }
+    // Refused rather than ignored: players would silently lose encryption.
+    let public_key = hb.public_key.as_deref().map(RelayPublicKey::parse).transpose()
+        .map_err(|_| ApiError::BadRequest("Invalid public_key".into()))?;
     debug!("heartbeat from {}: {} players, {} rooms", hb.relay_id, hb.players, hb.room_list.len());
     let usage = hb.usage.take();
     let apps: Vec<String> = hb.app_players.keys().cloned().collect();
-    state.relays.heartbeat(hb, Instant::now());
+    state.relays.heartbeat(hb, public_key, Instant::now());
 
     let now = unix_now();
     if state.config.analytics {

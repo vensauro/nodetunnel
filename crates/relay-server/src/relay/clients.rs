@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use nodetunnel_ticket::{Limits, RoomGrant, Trust};
+use nodetunnel_ticket::{Limits, RoomGrant, Ticket, Trust};
 
 /// An enum to store different states that a client can be in.
 /// Defaults to `Connected`
@@ -28,6 +28,9 @@ pub struct Client {
     pub state: ClientState,
     /// Waiting for a remote app check. Further auth packets are ignored.
     pub auth_pending: bool,
+    /// The ticket that opened this encrypted connection, already checked and
+    /// marked as used. `None` on unencrypted ones.
+    pub hello_ticket: Option<Ticket>,
     /// Who the player is, from their ticket. `None` in `open`/`app_id` modes.
     pub player: Option<Player>,
     /// Rooms this client may create or join. `Any` without a ticket.

@@ -6,6 +6,10 @@ use std::collections::HashMap;
 /// a trusted issuer floods the relay; past it, new tickets are refused.
 const MAX_ENTRIES: usize = 100_000;
 
+/// IDs are kept a bit past their expiry. If the clock steps back, a ticket
+/// must not work again: two encrypted sessions with one key would be unsafe.
+const CLOCK_MARGIN_SECS: i64 = 600;
+
 #[derive(Default)]
 pub struct ReplayCache {
     seen: HashMap<String, i64>,
@@ -25,9 +29,9 @@ impl ReplayCache {
         true
     }
 
-    /// Forgets tickets that have expired; they are rejected on `exp` anyway.
+    /// Forgets tickets that expired a while ago; they are rejected on `exp` anyway.
     pub fn prune(&mut self, now_unix: i64) {
-        self.seen.retain(|_, exp| *exp >= now_unix);
+        self.seen.retain(|_, exp| exp.saturating_add(CLOCK_MARGIN_SECS) >= now_unix);
     }
 
     pub fn len(&self) -> usize {
@@ -53,6 +57,8 @@ mod tests {
         cache.first_use("old", 10);
         cache.first_use("new", 50);
         cache.prune(20);
+        assert_eq!(cache.len(), 2, "kept in case the clock steps back");
+        cache.prune(20 + CLOCK_MARGIN_SECS);
         assert_eq!(cache.len(), 1);
         assert!(!cache.first_use("new", 50));
     }

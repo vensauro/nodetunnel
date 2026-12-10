@@ -65,7 +65,7 @@ func _run() -> void:
 		return
 	var peer := NodeTunnelPeer.new()
 	peer.error.connect(func(msg): _check(false, "relay says: " + msg))
-	peer.connect_with_ticket(room["relay_address"], room["ticket"])
+	peer.connect_with_ticket(room["relay_address"], room["ticket"], room["session_key"])
 	root.multiplayer.multiplayer_peer = peer
 	await peer.authenticated
 	peer.host_room(true, "steam room")
