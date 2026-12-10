@@ -1,6 +1,6 @@
 # Player auth, tickets, limits and bans: design
 
-Status: milestones 1 to 3 are implemented (Dec 2026); the rest is a plan.
+Status: milestones 1 to 4 are implemented (Dec 2026); the rest is a plan.
 
 ## Problem
 
@@ -203,19 +203,28 @@ the dashboard will edit it later):
 
 ## Analytics
 
-Off unless an endpoint is configured. Self-hosted relays send nothing by
-default.
+Off by default on both sides: a relay reports only to the
+`HEARTBEAT_ENDPOINT` its operator sets, and a lobby stores statistics only
+with `ANALYTICS=true`, in its own database.
 
-- Relays send counters with the heartbeat: players, rooms, bytes per app,
-  disconnect reasons, rejected logins by reason, join-limit hits.
-- The lobby records events: logins per provider, tickets issued, rooms
-  created, bans.
-- The dashboard shows per-app and per-day charts: daily players, peak
-  concurrent players, bandwidth, provider mix, top abusers (player IDs that
-  hit limits).
-- Privacy: no IP addresses stored beyond the rate-limit window (hashed with
-  a rotating salt if kept at all), 30-day retention for raw events,
-  aggregates kept longer, per-player export and delete for account players.
+- Relays send counters per app with the heartbeat: current players, rooms
+  created, bytes of game data, disconnects and rejected connections by
+  reason, limit hits (with player IDs for ticket clients). Counters go in
+  numbered batches that are resent until delivered, and the lobby ignores
+  repeats, so an outage neither loses nor doubles them. They count for the
+  day they arrive.
+- The lobby counts logins per provider, tickets, bans and its own limit hits.
+- The dashboard has a page per app with per-day charts: daily players by
+  provider, peak concurrent players, bandwidth, and totals for disconnects,
+  rejections and limits, plus the players who hit limits most. It reads them
+  from the lobby's admin API (`LOBBY_URL`, `LOBBY_ADMIN_TOKEN`).
+- Privacy: no IP addresses, and no event log. The only personal data is
+  "player X was active in app Y on day Z, and hit N limits", deleted after
+  30 days. The counters per app and day name nobody and are kept 400 days.
+  Per-player export and delete comes with account players (milestone 6).
+- Daily players are those who logged in or got a ticket from the lobby.
+  Relays in `open` or `app_id` mode only add to the other numbers. The peak
+  is sampled at each heartbeat.
 
 ## Plugin API (Godot)
 
@@ -251,7 +260,8 @@ The lobby is a separate class. `NodeTunnelPeer` keeps working without it.
    audit log), the `lim` claim (bandwidth, room size, hosting) enforced by
    relays, room bans (`ban_peer`), app/global player and IP bans in the
    lobby, revocations in heartbeat replies, `BANNED_IPS` on relays.
-4. **Analytics.** Heartbeat counters, lobby events, dashboard charts.
+4. **Analytics** (done). Usage counters in relay heartbeats, daily
+   statistics in the lobby, a statistics page per app in the dashboard.
 5. **Steam provider.**
 6. **`account` provider** (email + OAuth).
 7. **Ticket-carried session keys** for UDP encryption (ties into the voice

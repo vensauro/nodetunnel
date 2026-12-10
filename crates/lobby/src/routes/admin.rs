@@ -1,18 +1,21 @@
-//! Admin API for policies and bans, for operators and the control plane.
+//! Admin API for policies, bans and statistics, for operators and the control plane.
 //! Authenticated with `X-Admin-Token`; disabled when `ADMIN_TOKEN` is empty.
+
+use std::time::Instant;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::apps::is_valid_app_id;
 use crate::bans::{Ban, NewBan};
 use crate::error::{ApiError, ApiResult};
 use crate::policy::AppPolicy;
 use crate::state::{unix_now, AppState};
+use crate::stats::{DayStats, LimitedPlayer, STATS_RETENTION_DAYS};
 use crate::store::AuditEntry;
 
 const MAX_LIST: i64 = 500;
@@ -125,6 +128,11 @@ pub async fn create_ban(State(state): State<AppState>, headers: HeaderMap, Json(
 
     let created = state.store.ban(id).await?.ok_or_else(|| ApiError::Internal("ban vanished".into()))?;
     state.store.audit(&ban.author, "ban.create", ban.app.as_deref(), &json!({ "ban": created, "sessions_ended": ended }), now).await?;
+    if state.config.analytics
+        && let Err(e) = state.store.count_ban(ban.app.as_deref(), now).await
+    {
+        warn!("counting a ban failed: {e}");
+    }
     info!("{} banned {} {} ({}, ban #{id})", ban.author, ban.target_kind, created.target, ban.scope);
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -156,4 +164,38 @@ pub async fn audit(State(state): State<AppState>, headers: HeaderMap, Query(f): 
     authorize(&state, &headers)?;
     let limit = f.limit.unwrap_or(100).clamp(1, MAX_LIST);
     Ok(Json(state.store.list_audit(f.app.as_deref(), limit).await?))
+}
+
+#[derive(Deserialize)]
+pub struct StatsRange {
+    days: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub struct AppStats {
+    /// `false` when `ANALYTICS` is off; the numbers are then old or zero.
+    enabled: bool,
+    players_now: usize,
+    /// Oldest first, ending today (UTC).
+    days: Vec<DayStats>,
+    /// Players who hit limits most. Covers at most the last 30 days.
+    limited_players: Vec<LimitedPlayer>,
+}
+
+pub async fn stats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(app): Path<String>,
+    Query(range): Query<StatsRange>,
+) -> ApiResult<Json<AppStats>> {
+    authorize(&state, &headers)?;
+    check_app(&app)?;
+    let days = range.days.unwrap_or(30).clamp(1, STATS_RETENTION_DAYS);
+    let now = unix_now();
+    Ok(Json(AppStats {
+        enabled: state.config.analytics,
+        players_now: state.relays.players_of(&app, Instant::now()),
+        days: state.store.daily_stats(&app, days, now).await?,
+        limited_players: state.store.limited_players(&app, days, now).await?,
+    }))
 }

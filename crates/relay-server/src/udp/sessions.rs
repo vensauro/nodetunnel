@@ -9,7 +9,7 @@ const MAX_RESEND_ROUNDS: u32 = 20;
 
 const MAX_SESSIONS: usize = 8192;
 
-const SESSION_LIMIT_REASON: &str = "Session limit reached";
+pub const SESSION_LIMIT_REASON: &str = "Session limit reached";
 const TIMED_OUT_REASON: &str = "Connection timed out due being idle";
 
 pub struct ClientSession {

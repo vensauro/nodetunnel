@@ -21,6 +21,7 @@ pub mod policy;
 pub mod relays;
 pub mod routes;
 pub mod state;
+pub mod stats;
 pub mod store;
 
 pub use config::Config;
@@ -41,6 +42,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/rooms/{code}/join", post(routes::rooms::join))
         .route("/v1/relays/heartbeat", post(routes::relays::heartbeat))
         .route("/v1/admin/apps/{app}/policy", get(routes::admin::get_policy).put(routes::admin::put_policy).delete(routes::admin::delete_policy))
+        .route("/v1/admin/apps/{app}/stats", get(routes::admin::stats))
         .route("/v1/admin/bans", get(routes::admin::list_bans).post(routes::admin::create_ban))
         .route("/v1/admin/bans/{id}", delete(routes::admin::lift_ban))
         .route("/v1/admin/audit", get(routes::admin::audit))
@@ -82,6 +84,10 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()> + Send + 'st
             cleanup_state.rooms_per_player.prune(now);
             if let Err(e) = cleanup_state.store.prune_sessions(unix_now()).await {
                 warn!("pruning sessions failed: {e}");
+            }
+            // Also when analytics was turned off: old rows still expire.
+            if let Err(e) = cleanup_state.store.prune_stats(unix_now()).await {
+                warn!("pruning statistics failed: {e}");
             }
         }
     });

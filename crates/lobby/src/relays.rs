@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::stats::UsageBatch;
+
 /// What a relay POSTs to `/v1/relays/heartbeat`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Heartbeat {
@@ -25,6 +27,11 @@ pub struct Heartbeat {
     /// Every room on the relay. Missing from older relays.
     #[serde(default)]
     pub room_list: Vec<RelayRoom>,
+    /// Connected players per app.
+    #[serde(default)]
+    pub app_players: HashMap<String, usize>,
+    #[serde(default)]
+    pub usage: Option<UsageBatch>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -44,6 +51,7 @@ struct LiveRelay {
     address: String,
     players: usize,
     rooms: Vec<RelayRoom>,
+    app_players: HashMap<String, usize>,
     last_seen: Instant,
 }
 
@@ -86,6 +94,7 @@ impl Relays {
             address: hb.address,
             players: hb.players,
             rooms: hb.room_list,
+            app_players: hb.app_players,
             last_seen: now,
         });
     }
@@ -118,6 +127,15 @@ impl Relays {
 
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.relay_id.cmp(&b.1.relay_id)));
         candidates.into_iter().next().map(|(_, t)| t)
+    }
+
+    /// Players of `app` connected right now, across every relay that is up.
+    pub fn players_of(&self, app: &str, now: Instant) -> usize {
+        let live = self.live.read().expect("relays lock");
+        live.values()
+            .filter(|r| self.is_up(r, now))
+            .filter_map(|r| r.app_players.get(app))
+            .fold(0, |sum, n| sum.saturating_add(*n))
     }
 
     /// The relay hosting room `code` of `app`.
@@ -167,6 +185,8 @@ mod tests {
             players,
             address: format!("{id}.example:8080"),
             room_list: rooms,
+            app_players: HashMap::new(),
+            usage: None,
         }
     }
 

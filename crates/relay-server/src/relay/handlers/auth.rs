@@ -61,7 +61,7 @@ impl<'a> AuthHandler<'a> {
 
     /// Checks what every auth packet has in common. Returns `false` if the
     /// client was rejected or is still waiting on an earlier attempt.
-    async fn precheck(&mut self, sender_id: u64, version: &str) -> bool {
+    async fn precheck(&mut self, sender_id: u64, app: &str, version: &str) -> bool {
         match self.clients.get(sender_id) {
             Some(client) if client.auth_pending => return false,
             Some(_) => {}
@@ -74,19 +74,19 @@ impl<'a> AuthHandler<'a> {
         let ip = self.udp.connection_manager.get_by_id(&sender_id).map(|s| s.addr.ip());
         if ip.is_some_and(|ip| self.auth.banned_ips.iter().any(|net| net.contains(&ip))) {
             info!("rejecting {}: banned IP", sender_id);
-            self.reject(sender_id, "Banned").await;
+            self.reject(sender_id, app, "banned", "Banned").await;
             return false;
         }
 
         if !self.is_version_allowed(version) {
             let msg = format!("Version {version} is not allowed.");
-            self.reject(sender_id, &msg).await;
+            self.reject(sender_id, app, "version", &msg).await;
             return false;
         }
 
         if self.clients.player_count() >= MAX_PLAYERS {
             warn!("rejecting {}: already at the {} player cap", sender_id, MAX_PLAYERS);
-            self.reject(sender_id, "Server is full").await;
+            self.reject(sender_id, app, "full", "Server is full").await;
             return false;
         }
 
@@ -97,11 +97,11 @@ impl<'a> AuthHandler<'a> {
     pub async fn authenticate_client(&mut self, sender_id: u64, app_token: &str, version: &str) {
         let modes = self.auth.settings.modes;
         if !modes.accepts_app_id() {
-            self.reject(sender_id, "This relay requires a ticket").await;
+            self.reject(sender_id, app_token, "ticket_required", "This relay requires a ticket").await;
             return;
         }
 
-        if !self.precheck(sender_id, version).await {
+        if !self.precheck(sender_id, app_token, version).await {
             return;
         }
 
@@ -119,7 +119,7 @@ impl<'a> AuthHandler<'a> {
             Decision::Denied => self.reject_app(sender_id, app_token).await,
             Decision::Busy => {
                 warn!("rejecting {}: too many app checks in flight", sender_id);
-                self.reject(sender_id, "Server busy, try again").await;
+                self.reject(sender_id, app_token, "busy", "Server busy, try again").await;
             }
             Decision::Pending => {
                 if let Some(client) = self.clients.get_mut(sender_id) {
@@ -133,7 +133,7 @@ impl<'a> AuthHandler<'a> {
     /// The signature, expiry and audience are checked offline.
     pub async fn authenticate_ticket(&mut self, sender_id: u64, ticket: &[u8], version: &str) {
         let Some(verifier) = &self.auth.settings.verifier else {
-            self.reject(sender_id, "This relay does not accept tickets").await;
+            self.reject(sender_id, "", "ticket_unsupported", "This relay does not accept tickets").await;
             return;
         };
 
@@ -141,19 +141,22 @@ impl<'a> AuthHandler<'a> {
             Ok(ticket) => ticket,
             Err(e) => {
                 info!("rejecting ticket from {}: {}", sender_id, e);
-                self.reject(sender_id, &format!("Invalid ticket: {e}")).await;
+                self.reject(sender_id, "", "ticket_invalid", &format!("Invalid ticket: {e}")).await;
                 return;
             }
         };
 
-        if !self.precheck(sender_id, version).await {
+        // The issuer vouches for the app, so rejections from here on count for it.
+        self.apps.get_or_create(&ticket.app);
+
+        if !self.precheck(sender_id, &ticket.app, version).await {
             return;
         }
 
         if let Some(r) = self.auth.revoked.find(&ticket.player, &ticket.app) {
             let msg = ban_message(&r.reason);
             info!("rejecting {}: {} is banned", sender_id, ticket.player);
-            self.reject(sender_id, &msg).await;
+            self.reject(sender_id, &ticket.app, "banned", &msg).await;
             return;
         }
 
@@ -161,7 +164,7 @@ impl<'a> AuthHandler<'a> {
         // the cap can retry with the same ticket.
         if !self.auth.replay.first_use(&ticket.id, ticket.expires_at) {
             warn!("rejecting {}: ticket {} was already used", sender_id, ticket.id);
-            self.reject(sender_id, "Ticket was already used").await;
+            self.reject(sender_id, &ticket.app, "ticket_reused", "Ticket was already used").await;
             return;
         }
 
@@ -198,7 +201,7 @@ impl<'a> AuthHandler<'a> {
             if !result.allowed {
                 self.reject_app(client_id, &result.app).await;
             } else if self.clients.player_count() >= MAX_PLAYERS {
-                self.reject(client_id, "Server is full").await;
+                self.reject(client_id, &result.app, "full", "Server is full").await;
             } else {
                 self.accept(client_id, &result.app).await;
             }
@@ -211,10 +214,7 @@ impl<'a> AuthHandler<'a> {
             return;
         };
 
-        let app_id = match self.apps.get_by_token(app_token) {
-            Some(app) => app.id,
-            None => self.apps.create(app_token.to_string())
-        };
+        let app_id = self.apps.get_or_create(app_token);
 
         client.state = ClientState::Authenticated { app_id };
         info!("client {} authenticated for app {}", sender_id, app_token);
@@ -223,10 +223,12 @@ impl<'a> AuthHandler<'a> {
 
     async fn reject_app(&mut self, sender_id: u64, app_token: &str) {
         let msg = format!("App token {app_token} is not allowed.");
-        self.reject(sender_id, &msg).await;
+        self.reject(sender_id, app_token, "app_not_allowed", &msg).await;
     }
 
-    async fn reject(&mut self, sender_id: u64, msg: &str) {
+    /// `reason` is the label the rejection is counted under.
+    async fn reject(&mut self, sender_id: u64, app: &str, reason: &'static str, msg: &str) {
+        self.apps.usage_mut(app).reject(reason);
         self.send_err(sender_id, msg).await;
         self.force_disconnect(sender_id).await;
     }

@@ -78,6 +78,10 @@ pub struct Config {
     #[serde(default = "defaults::revocation_window_secs")]
     pub revocation_window_secs: u64,
 
+    /// Keep usage statistics per app and day (see stats.rs).
+    #[serde(default)]
+    pub analytics: bool,
+
     /// Read the client IP from `X-Forwarded-For`. Only behind a proxy you run.
     #[serde(default)]
     pub trust_proxy: bool,

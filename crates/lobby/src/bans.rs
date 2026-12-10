@@ -98,7 +98,7 @@ pub fn player_message(ban: &Ban) -> String {
     }
 }
 
-fn format_unix(at: i64) -> String {
+pub(crate) fn format_unix(at: i64) -> String {
     time_fmt(at).unwrap_or_else(|| at.to_string())
 }
 

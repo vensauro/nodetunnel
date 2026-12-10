@@ -52,6 +52,7 @@ the control plane. Every change is written to the audit log with its actor.
 | `GET /v1/admin/apps/{app}/policy` | | `{app, custom, policy}` (the default policy if none is set) |
 | `PUT /v1/admin/apps/{app}/policy` | `{actor, policy}` | the stored policy |
 | `DELETE /v1/admin/apps/{app}/policy?actor=` | | 204, back to `DEFAULT_POLICY` |
+| `GET /v1/admin/apps/{app}/stats?days=` | 1 to 400, default 30 | `{enabled, players_now, days, limited_players}`, see Statistics |
 | `GET /v1/admin/bans?app=&target=&all=&limit=` | | active bans (`all=true` adds lifted/expired) |
 | `POST /v1/admin/bans` | `{scope, app?, target_kind, target, reason, author, expires_in_secs?}` | 201 + the ban |
 | `DELETE /v1/admin/bans/{id}?actor=` | | 204, lifts it |
@@ -89,6 +90,16 @@ missing is allowed / unlimited.
 - Players see "You are banned" (with the end date for temporary bans); the
   reason is only for moderators.
 - Room bans are the host's (`NodeTunnelPeer.ban_peer`) and live on the relay.
+
+### Statistics
+
+Off unless `ANALYTICS=true`. Numbers per app and UTC day, oldest first:
+`players`, `logins` (by provider), `tickets` (`host`, `join`),
+`peak_players`, `bytes`, `rooms`, `bans`, and `disconnects`, `rejected`,
+`limit_hits` (by reason). `limited_players` lists who hit limits most.
+
+No IP addresses are stored with them. Rows naming a player are deleted after
+30 days, the anonymous counters after 400.
 
 ### Device login
 

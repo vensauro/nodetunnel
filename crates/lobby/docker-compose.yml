@@ -4,6 +4,7 @@
 #   PUBLIC_HOST                            the host players reach the relay at
 #   APPS                                   your app IDs
 #   ADMIN_TOKEN                            optional, enables the admin API
+#   ANALYTICS                              optional, true keeps statistics
 services:
   lobby:
     image: ghcr.io/vensauro/nodetunnel-lobby:latest
@@ -21,6 +22,7 @@ services:
       - RELAY_TOKEN=${RELAY_TOKEN}
       - ADMIN_TOKEN=${ADMIN_TOKEN:-}
       - DEFAULT_POLICY=${DEFAULT_POLICY:-}
+      - ANALYTICS=${ANALYTICS:-false}
       - TRUST_PROXY=${TRUST_PROXY:-false}
 
   relay:

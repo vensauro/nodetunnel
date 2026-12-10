@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -17,9 +18,11 @@ use crate::relay::handlers::joiner_keys;
 use crate::relay::handlers::room::RoomHandler;
 use crate::relay::revocations::{HeartbeatReply, Revocation, Revocations};
 use crate::relay::join_limiter::JoinLimiter;
+use crate::relay::usage::{UsageBatch, UsageOutbox};
 use crate::relay::whitelist::{RemoteResult, Whitelist};
 use crate::udp::common::{TransferChannel, ServerEvent};
 use crate::udp::paper_interface::PaperInterface;
+use crate::udp::sessions::SESSION_LIMIT_REASON;
 
 pub struct RelayServer {
     udp: PaperInterface,
@@ -38,6 +41,7 @@ pub struct RelayServer {
     /// on the next room check instead of waiting for the regular interval.
     heartbeat_delivered: Arc<AtomicBool>,
     last_heartbeat_at: Option<Instant>,
+    usage: UsageOutbox,
 
     config: Config,
     apps: Apps,
@@ -73,6 +77,11 @@ struct Heartbeat<'a> {
     address: &'a str,
     /// Every room, so a lobby can list them and route joins by code.
     room_list: Vec<HeartbeatRoom<'a>>,
+    /// Authenticated players per app right now.
+    app_players: HashMap<&'a str, usize>,
+    /// Counters since the last delivered batch. See `usage.rs`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<UsageBatch>,
 }
 
 #[derive(Serialize, Hash)]
@@ -90,6 +99,22 @@ struct HeartbeatRoom<'a> {
 /// within this long, instead of waiting for the next regular heartbeat.
 const ROOM_CHANGE_CHECK: Duration = Duration::from_secs(1);
 const HEARTBEAT_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+fn heartbeat_rooms<'a>(apps: &'a Apps, clients: &'a Clients) -> Vec<HeartbeatRoom<'a>> {
+    apps.iter()
+        .flat_map(|app| app.rooms.iter().map(move |room| (app, room)))
+        .map(|(app, room)| HeartbeatRoom {
+            code: &room.join_code,
+            app: &app.token,
+            public: room.is_public,
+            metadata: &room.metadata,
+            players: room.get_clients().len(),
+            host: clients.get(room.get_host())
+                .and_then(|c| c.player.as_ref())
+                .map(|p| p.id.as_str()),
+        })
+        .collect()
+}
 
 /// Order-independent fingerprint of the room list.
 fn rooms_fingerprint(rooms: &[HeartbeatRoom<'_>]) -> u64 {
@@ -159,6 +184,7 @@ impl RelayServer {
             last_rooms_sent: None,
             heartbeat_delivered: Arc::new(AtomicBool::new(false)),
             last_heartbeat_at: None,
+            usage: UsageOutbox::new(),
             config,
             apps: Apps::new(),
             clients: Clients::new(),
@@ -208,11 +234,15 @@ impl RelayServer {
                     self.auth.replay.prune(unix_now());
                     // TODO: remove magic numbers
                     for (client_id, reason) in self.udp.connection_manager.expired_sessions(SESSION_IDLE_TIMEOUT) {
+                        let cause = if reason == SESSION_LIMIT_REASON { "session_limit" } else { "timeout" };
+                        if cause == "session_limit" {
+                            self.count_limit_hit(client_id, "session");
+                        }
                         DisconnectHandler::new(
                             &mut self.udp,
                             &mut self.clients,
                             &mut self.apps,
-                        ).drop_client(client_id, reason).await;
+                        ).drop_client(client_id, reason, cause).await;
                     }
                 }
 
@@ -234,26 +264,11 @@ impl RelayServer {
 
     /// Sends a heartbeat. Unless `always`, only when the rooms changed.
     fn send_heartbeat(&mut self, always: bool) {
-        let endpoint = &self.config.heartbeat_endpoint;
-        if endpoint.is_empty() {
+        if self.config.heartbeat_endpoint.is_empty() {
             return;
         }
 
-        let room_list: Vec<HeartbeatRoom<'_>> = self.apps.iter()
-            .flat_map(|app| app.rooms.iter().map(move |room| (app, room)))
-            .map(|(app, room)| HeartbeatRoom {
-                code: &room.join_code,
-                app: &app.token,
-                public: room.is_public,
-                metadata: &room.metadata,
-                players: room.get_clients().len(),
-                host: self.clients.get(room.get_host())
-                    .and_then(|c| c.player.as_ref())
-                    .map(|p| p.id.as_str()),
-            })
-            .collect();
-
-        let fingerprint = rooms_fingerprint(&room_list);
+        let fingerprint = rooms_fingerprint(&heartbeat_rooms(&self.apps, &self.clients));
         if !always {
             let now = Instant::now();
             let delivered = self.heartbeat_delivered.load(Ordering::Relaxed);
@@ -273,6 +288,17 @@ impl RelayServer {
         } else {
             &self.config.heartbeat_token
         };
+        let usage = self.usage.batch(self.apps.usages_mut());
+        let usage_seq = usage.as_ref().map_or(0, |b| b.seq);
+        let usage_confirmed = self.usage.confirmed();
+
+        let room_list = heartbeat_rooms(&self.apps, &self.clients);
+        let mut app_players: HashMap<&str, usize> = HashMap::new();
+        for id in self.clients.ids() {
+            if let Some(app) = self.clients.get(id).and_then(|c| c.state.app_id()).and_then(|id| self.apps.get(id)) {
+                *app_players.entry(&app.token).or_default() += 1;
+            }
+        }
         let body = Heartbeat {
             relay_id: &self.config.relay_id,
             version: env!("CARGO_PKG_VERSION"),
@@ -280,10 +306,12 @@ impl RelayServer {
             rooms: room_list.len(),
             address: &self.config.public_address,
             room_list,
+            app_players,
+            usage,
         };
 
         let request = self.http_client
-            .post(endpoint)
+            .post(&self.config.heartbeat_endpoint)
             .header("X-Relay-Token", token)
             .json(&body);
         self.last_rooms_sent = Some(fingerprint);
@@ -297,6 +325,7 @@ impl RelayServer {
             let delivered = match request.send().await {
                 Ok(res) if res.status().is_success() => {
                     debug!("heartbeat sent");
+                    usage_confirmed.fetch_max(usage_seq, Ordering::Relaxed);
                     // A lobby replies with bans to apply; other endpoints may not.
                     if let Ok(reply) = res.json::<HeartbeatReply>().await {
                         if !reply.revoked.is_empty() {
@@ -316,6 +345,12 @@ impl RelayServer {
             };
             delivered_flag.store(delivered, Ordering::Relaxed);
         });
+    }
+
+    fn count_limit_hit(&mut self, client_id: u64, kind: &'static str) {
+        let Some(client) = self.clients.get(client_id) else { return };
+        let Some(app) = client.state.app_id().and_then(|id| self.apps.get_mut(id)) else { return };
+        app.usage.limit_hit(kind, client.player.as_ref().map(|p| p.id.as_str()));
     }
 
     /// Remembers lobby bans and kicks the matching players.
@@ -344,7 +379,7 @@ impl RelayServer {
         let mut dh = DisconnectHandler::new(&mut self.udp, &mut self.clients, &mut self.apps);
         for (id, msg) in to_kick {
             info!("kicking banned client {}", id);
-            dh.drop_client(id, &msg).await;
+            dh.drop_client(id, &msg, "lobby_ban").await;
         }
     }
 
@@ -353,6 +388,14 @@ impl RelayServer {
         match event {
             ServerEvent::ClientConnected { client_id } => {
                 self.clients.create(client_id);
+            }
+            ServerEvent::ClientRemoved { client_id } => {
+                // Without this the client would keep its player slot and room forever.
+                DisconnectHandler::new(
+                    &mut self.udp,
+                    &mut self.clients,
+                    &mut self.apps,
+                ).handle_disconnect(client_id, "bad_packet").await;
             }
             ServerEvent::PacketReceived { client_id, data, channel } => {
                 debug!("got packet: {:?}", data);
@@ -463,6 +506,7 @@ impl RelayServer {
                 if ip.is_some_and(|ip| self.join_limiter.is_blocked(ip, now)) {
                     warn!("client {} hit the failed-join limit", from_client_id);
                     rh.send_err(from_client_id, "Too many join attempts, wait a minute").await;
+                    self.count_limit_hit(from_client_id, "join_attempts");
                     return;
                 }
 
@@ -556,5 +600,36 @@ impl RelayServer {
         for (app_id, room_id) in to_remove {
             rh.remove_room(app_id, room_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::limits::TrafficLimits;
+    use tokio::net::UdpSocket;
+
+    #[tokio::test]
+    async fn a_bad_packet_frees_the_player_slot() {
+        let config: Config = toml::from_str("auth_modes = [\"open\"]").unwrap();
+        let udp = PaperInterface::new("127.0.0.1:0".parse().unwrap(), TrafficLimits::from_config(&config)).await.unwrap();
+        let addr = udp.socket.local_addr().unwrap();
+        let mut server = RelayServer::new(udp, config);
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let id = server.udp.connection_manager.create_session(socket.local_addr().unwrap()).id;
+        let app_id = server.apps.create("game".into());
+        server.clients.create(id);
+        server.clients.get_mut(id).unwrap().state = ClientState::Authenticated { app_id };
+        assert_eq!(server.clients.player_count(), 1);
+
+        // A reliable packet cut off before its sequence number.
+        socket.send_to(&[2], addr).await.unwrap();
+        for event in server.udp.recv_events().await.unwrap() {
+            server.handle_event(event).await;
+        }
+
+        assert_eq!(server.clients.player_count(), 0);
+        assert_eq!(server.apps.get(app_id).unwrap().usage.disconnects["bad_packet"], 1);
     }
 }

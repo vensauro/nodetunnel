@@ -54,10 +54,11 @@ pub async fn create(State(state): State<AppState>, headers: HeaderMap) -> ApiRes
     if let Some(limit) = rules.rooms_per_hour {
         let key = format!("{}|{}", session.app, session.player_id);
         if !state.rooms_per_player.hit_with_limit(&key, limit, Instant::now()) {
+            state.count_limit_hit(&session, "rooms_per_hour").await;
             return Err(ApiError::TooManyRequests);
         }
     }
-    admit(&state, &session, trust, target, RoomGrant::Create, rules.host_limits())
+    admit(&state, &session, trust, target, RoomGrant::Create, rules.host_limits()).await
 }
 
 /// A ticket to join room `code`, on the relay that hosts it.
@@ -73,13 +74,15 @@ pub async fn join(State(state): State<AppState>, headers: HeaderMap, Path(code):
     }
     let target = state.relays.find_room(&session.app, &code, Instant::now())
         .ok_or_else(|| ApiError::NotFound("Room not found".into()))?;
-    admit(&state, &session, trust, target, RoomGrant::Join(code), rules.join_limits())
+    admit(&state, &session, trust, target, RoomGrant::Join(code), rules.join_limits()).await
 }
 
-fn admit(state: &AppState, session: &Session, trust: Trust, target: Target, room: RoomGrant, limits: Limits) -> ApiResult<Json<Admission>> {
+async fn admit(state: &AppState, session: &Session, trust: Trust, target: Target, room: RoomGrant, limits: Limits) -> ApiResult<Json<Admission>> {
     if !state.tickets_per_player.hit(&session.player_id, Instant::now()) {
+        state.count_limit_hit(session, "tickets_per_minute").await;
         return Err(ApiError::TooManyRequests);
     }
+    let kind = if matches!(room, RoomGrant::Join(_)) { "join" } else { "host" };
     let ttl = state.config.ticket_ttl_secs;
     let ticket = state.signer.sign(&TicketRequest {
         audience: target.relay_id.clone(),
@@ -91,5 +94,6 @@ fn admit(state: &AppState, session: &Session, trust: Trust, target: Target, room
         ttl: Duration::from_secs(ttl),
     }).map_err(|e| ApiError::Internal(format!("signing a ticket: {e}")))?;
 
+    state.count_action(session, "tickets", kind).await;
     Ok(Json(Admission { relay_id: target.relay_id, relay_address: target.address, ticket, expires_in: ttl }))
 }

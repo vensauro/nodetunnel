@@ -41,6 +41,10 @@ export function createApp(input: { name: string; description: string; ownerEmail
   return app;
 }
 
+export function findOwnedApp(id: string, ownerEmail: string): App | undefined {
+  return db.prepare("SELECT * FROM apps WHERE id = ? AND owner_email = ?").get(id, ownerEmail) as App | undefined;
+}
+
 export function findActiveApp(id: string): App | undefined {
   return db.prepare("SELECT * FROM apps WHERE id = ? AND status = 'active'").get(id) as App | undefined;
 }

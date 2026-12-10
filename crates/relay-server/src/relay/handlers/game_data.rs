@@ -40,7 +40,7 @@ impl<'a> GameDataHandler<'a> {
             return;
         };
 
-        self.send_packet(
+        let sent = self.send_packet(
             target_renet_id,
             &Packet::GameData {
                 from_peer: sender_godot_id,
@@ -48,12 +48,21 @@ impl<'a> GameDataHandler<'a> {
             },
             *channel,
         ).await;
+
+        if let Some(app) = self.apps.get_mut(client_app_id) {
+            app.usage.bytes = app.usage.bytes.saturating_add(sent);
+        }
     }
 
     // TODO: get rid of duplicates
-    async fn send_packet(&mut self, target: u64, packet: &Packet, channel: TransferChannel) {
-        if let Err(e) = self.udp.send(target, packet.to_bytes(), channel, TrafficClass::Gameplay).await {
-            warn!("failed to send packet: {}", e);
+    /// Returns the bytes sent, 0 if the packet was dropped.
+    async fn send_packet(&mut self, target: u64, packet: &Packet, channel: TransferChannel) -> u64 {
+        match self.udp.send(target, packet.to_bytes(), channel, TrafficClass::Gameplay).await {
+            Ok(sent) => sent,
+            Err(e) => {
+                warn!("failed to send packet: {}", e);
+                0
+            }
         }
     }
 }

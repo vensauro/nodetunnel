@@ -1,4 +1,5 @@
-//! Persistent data: devices and sessions. SQLite for now; the queries are
+//! Persistent data: devices, sessions, policies and bans (statistics are in
+//! stats.rs). SQLite for now; the queries are
 //! plain SQL so a Postgres backend can follow when one instance isn't enough.
 
 use std::str::FromStr;
@@ -10,7 +11,7 @@ use crate::bans::{Ban, NewBan};
 
 #[derive(Clone)]
 pub struct Store {
-    pool: SqlitePool,
+    pub(crate) pool: SqlitePool,
 }
 
 #[derive(Debug, Clone)]
