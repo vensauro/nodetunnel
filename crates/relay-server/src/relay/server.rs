@@ -784,7 +784,7 @@ mod tests {
             f.server.udp.do_resends(Duration::from_millis(10)).await;
             tokio::time::sleep(Duration::from_millis(10)).await;
             let resent = client.datagrams();
-            assert!(!resent.is_empty() && resent.iter().all(|d| d[0] == secure::SEALED));
+            assert!(!resent.is_empty() && resent.iter().all(|d| secure::is_sealed(d[0])));
 
             let create = Packet::CreateRoom { is_public: false, metadata: "secret".into() };
             let packet = client.channel.encode(&create.to_bytes(), PacketType::ReliableOrdered);
@@ -839,6 +839,7 @@ mod tests {
             client.send(&leave).await;
             client.send(&[2]).await;
             client.send(&[secure::SEALED; 60]).await;
+            client.send(&[secure::WHOLE; 60]).await;
             let (ticket, key) = f.ticket();
             let mut other = Client::new(&f, &ticket, &key).await;
             let hello = other.hello();
