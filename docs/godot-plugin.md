@@ -144,13 +144,13 @@ if not await lobby.login_device():
 
 # Host: the lobby picks a relay.
 var room := await lobby.create_room()
-peer.connect_with_ticket(room.relay_address, room.ticket)
+peer.connect_with_ticket(room.relay_address, room.ticket, room.session_key)
 await peer.authenticated
 peer.host_room(true, "My Game")
 
 # Join: by code, or pick one from await lobby.list_rooms().
 var room := await lobby.join_room("ABC123")
-peer.connect_with_ticket(room.relay_address, room.ticket)
+peer.connect_with_ticket(room.relay_address, room.ticket, room.session_key)
 await peer.authenticated
 peer.join_room("ABC123")
 ```
@@ -160,6 +160,8 @@ if not await lobby.login_steam():
 	return  # or fall back to login_device(), which is a different player
 ```
 With another Steam library, make a Web API ticket for `lobby.steam_identity()` and pass it to `lobby.login_steam_ticket(ticket)`.
+
+The `session_key` encrypts everything between the player and the relay, including voice and chat sent through it. The relay itself still reads the traffic, as it has to route it. `connect_to_relay` is not encrypted.
 
 Tickets work once and expire after about a minute, so ask the lobby for a new one each time you connect. A lobby is never required: `connect_to_relay` keeps working with relays in `open` or `app_id` mode, for LAN and self-hosted play. Consider offering players "Official servers / Custom relay / LAN".
 

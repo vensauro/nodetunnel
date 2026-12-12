@@ -130,7 +130,7 @@ func _connect(room: Dictionary) -> bool:
 	peer.error.connect(func(msg):
 		_log("relay says: %s" % msg)
 		last_error = msg)
-	if peer.connect_with_ticket(room["relay_address"], room["ticket"]) != OK:
+	if peer.connect_with_ticket(room["relay_address"], room["ticket"], room["session_key"]) != OK:
 		return false
 	root.multiplayer.multiplayer_peer = peer
 	await peer.authenticated

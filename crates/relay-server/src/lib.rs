@@ -40,7 +40,8 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
         limits.interval.as_millis()
     );
 
-    let transport = PaperInterface::new(addr, limits).await?;
+    let mut transport = PaperInterface::new(addr, limits).await?;
+    transport.require_encryption = config.require_encryption;
 
     let mut server = RelayServer::new(transport, config);
     info!("relay server started on {}", addr);

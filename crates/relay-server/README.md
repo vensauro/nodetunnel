@@ -42,6 +42,10 @@ cargo run -p nodetunnel-ticket -- keygen
 cargo run -p nodetunnel-ticket -- sign --key env:SECRET --issuer lobby --relay <RELAY_ID> --app <app_id>
 ```
 
+With a [lobby](../lobby/README.md), connections made with tickets are encrypted. `REQUIRE_ENCRYPTION=true` ignores all other traffic, which also keeps packets from faked addresses from using up sessions. It needs `AUTH_MODES=ticket` and `HEARTBEAT_ENDPOINT`. Tickets made with `sign` carry no key, so they stop working with it.
+
+`open` and `app_id` connections are not encrypted.
+
 See [docs/design/player-auth.md](../../docs/design/player-auth.md).
 
 ---

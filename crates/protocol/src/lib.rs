@@ -3,5 +3,6 @@
 pub mod error;
 pub mod ids;
 pub mod packet;
+pub mod secure;
 pub mod serialize;
 pub mod version;

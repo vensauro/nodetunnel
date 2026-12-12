@@ -8,6 +8,7 @@ use serde::Serialize;
 use tracing::{debug, info, warn};
 use crate::config::loader::Config;
 use nodetunnel_protocol::packet::Packet;
+use nodetunnel_ticket::RelayKey;
 use crate::relay::apps::Apps;
 use crate::relay::clients::{ClientState, Clients};
 use crate::relay::handlers::auth::{AuthHandler, AuthState};
@@ -82,6 +83,9 @@ struct Heartbeat<'a> {
     /// Counters since the last delivered batch. See `usage.rs`.
     #[serde(skip_serializing_if = "Option::is_none")]
     usage: Option<UsageBatch>,
+    /// For session keys in tickets. Only in `ticket` mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_key: Option<String>,
 }
 
 #[derive(Serialize, Hash)]
@@ -172,6 +176,7 @@ impl RelayServer {
             http_client,
             auth: AuthState {
                 settings,
+                relay_key: RelayKey::generate().expect("the system has a random source"),
                 whitelist,
                 replay: ReplayCache::new(),
                 banned_ips,
@@ -308,6 +313,7 @@ impl RelayServer {
             room_list,
             app_players,
             usage,
+            public_key: self.auth.settings.modes.ticket.then(|| self.auth.relay_key.public_key()),
         };
 
         let request = self.http_client
@@ -388,6 +394,15 @@ impl RelayServer {
         match event {
             ServerEvent::ClientConnected { client_id } => {
                 self.clients.create(client_id);
+            }
+            ServerEvent::Hello { addr, datagram } => {
+                AuthHandler::new(
+                    &mut self.udp,
+                    &mut self.auth,
+                    &mut self.clients,
+                    &mut self.apps,
+                    &self.config,
+                ).handle_hello(addr, &datagram).await;
             }
             ServerEvent::ClientRemoved { client_id } => {
                 // Without this the client would keep its player slot and room forever.
@@ -631,5 +646,271 @@ mod tests {
 
         assert_eq!(server.clients.player_count(), 0);
         assert_eq!(server.apps.get(app_id).unwrap().usage.disconnects["bad_packet"], 1);
+    }
+
+    mod encryption {
+        use super::*;
+        use nodetunnel_protocol::secure::{self, SecureSession, SessionKey};
+        use nodetunnel_protocol::version::PROTOCOL_VERSION;
+        use nodetunnel_ticket::{generate_keypair, Limits, RelayPublicKey, RoomGrant, SigningKey, TicketRequest, Trust};
+        use paperudp::channel::{Channel, DecodeResult};
+        use paperudp::packet::PacketType;
+        use std::net::SocketAddr;
+
+        struct Fixture {
+            server: RelayServer,
+            addr: SocketAddr,
+            signer: SigningKey,
+        }
+
+        impl Fixture {
+            async fn new(require_encryption: bool) -> Self {
+                let (secret, public) = generate_keypair().unwrap();
+                let config: Config = toml::from_str(&format!(
+                    "auth_modes = [\"ticket\"]\nrelay_id = \"relay-1\"\nticket_issuers = [\"lobby:{public}\"]\n\
+                     allowed_versions = [\"{PROTOCOL_VERSION}\"]"
+                )).unwrap();
+                let mut udp = PaperInterface::new("127.0.0.1:0".parse().unwrap(), TrafficLimits::from_config(&config)).await.unwrap();
+                udp.require_encryption = require_encryption;
+                let addr = udp.socket.local_addr().unwrap();
+                Self { server: RelayServer::new(udp, config), addr, signer: SigningKey::new("lobby", &secret).unwrap() }
+            }
+
+            fn request() -> TicketRequest {
+                TicketRequest {
+                    audience: "relay-1".into(),
+                    player: "device:a".into(),
+                    app: "game".into(),
+                    room: RoomGrant::Create,
+                    trust: Trust::Anonymous,
+                    limits: Limits::default(),
+                    ttl: Duration::from_secs(60),
+                }
+            }
+
+            fn ticket(&self) -> (String, SessionKey) {
+                let key = RelayPublicKey::parse(&self.server.auth.relay_key.public_key()).unwrap();
+                self.signer.sign_encrypted(&Self::request(), &key).unwrap()
+            }
+
+            /// Lets the relay handle everything it has received.
+            async fn pump(&mut self) {
+                while let Ok(events) = tokio::time::timeout(Duration::from_millis(50), self.server.udp.recv_events()).await {
+                    for event in events.unwrap() {
+                        self.server.handle_event(event).await;
+                    }
+                }
+            }
+
+            fn sessions(&self) -> usize {
+                self.server.clients.ids().len()
+            }
+        }
+
+        struct Client {
+            socket: UdpSocket,
+            relay: SocketAddr,
+            ticket: String,
+            secure: SecureSession,
+            channel: Channel,
+        }
+
+        impl Client {
+            async fn new(f: &Fixture, ticket: &str, key: &SessionKey) -> Self {
+                Self {
+                    socket: UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                    relay: f.addr,
+                    ticket: ticket.into(),
+                    secure: SecureSession::client(key),
+                    channel: Channel::new(),
+                }
+            }
+
+            fn auth_packet(&mut self, ticket: &[u8]) -> Vec<u8> {
+                let packet = Packet::AuthenticateTicket { version: PROTOCOL_VERSION.into(), ticket: ticket.to_vec() };
+                self.channel.encode(&packet.to_bytes(), PacketType::ReliableOrdered)
+            }
+
+            fn hello(&mut self) -> Vec<u8> {
+                let packet = self.auth_packet(b"");
+                self.secure.seal_hello(self.ticket.as_bytes(), &packet)
+            }
+
+            async fn send(&self, datagram: &[u8]) {
+                self.socket.send_to(datagram, self.relay).await.unwrap();
+            }
+
+            fn datagrams(&self) -> Vec<Vec<u8>> {
+                let mut buf = [0; 2048];
+                std::iter::from_fn(|| self.socket.try_recv(&mut buf).ok().map(|n| buf[..n].to_vec())).collect()
+            }
+
+            /// Packets the relay sent. Fails on anything unencrypted.
+            fn packets(&mut self) -> Vec<Packet> {
+                let mut out = vec![];
+                for d in self.datagrams() {
+                    let plain = self.secure.open(&d).expect("the relay sent something unencrypted");
+                    if let DecodeResult::Reliable { payload, .. } | DecodeResult::Unreliable { payload } = self.channel.decode(&plain) {
+                        out.extend(payload.iter().map(|p| Packet::from_server_bytes(p).unwrap()));
+                    }
+                }
+                out
+            }
+
+            fn refusal(&self) -> Option<u8> {
+                self.datagrams().iter().find_map(|d| secure::parse_refused(d, self.secure.random()))
+            }
+        }
+
+        async fn connected(f: &mut Fixture) -> Client {
+            let (ticket, key) = f.ticket();
+            let mut client = Client::new(f, &ticket, &key).await;
+            let hello = client.hello();
+            client.send(&hello).await;
+            f.pump().await;
+            let packets = client.packets();
+            assert!(matches!(packets[..], [Packet::ClientAuthenticated]), "{packets:?}");
+            client
+        }
+
+        #[tokio::test]
+        async fn a_client_connects_and_everything_is_encrypted() {
+            let mut f = Fixture::new(true).await;
+            let mut client = connected(&mut f).await;
+            assert_eq!(f.server.clients.player_count(), 1);
+
+            // Let the relay resend what was never acked: encrypted as well.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            f.server.udp.do_resends(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let resent = client.datagrams();
+            assert!(!resent.is_empty() && resent.iter().all(|d| d[0] == secure::SEALED));
+
+            let create = Packet::CreateRoom { is_public: false, metadata: "secret".into() };
+            let packet = client.channel.encode(&create.to_bytes(), PacketType::ReliableOrdered);
+            let sealed = client.secure.seal(&packet);
+            client.send(&sealed).await;
+            f.pump().await;
+            assert!(client.packets().iter().any(|p| matches!(p, Packet::ConnectedToRoom { .. })));
+        }
+
+        #[tokio::test]
+        async fn copied_hellos_open_one_session() {
+            let mut f = Fixture::new(false).await;
+            let (ticket, key) = f.ticket();
+            let mut client = Client::new(&f, &ticket, &key).await;
+            let hello = client.hello();
+            client.send(&hello).await;
+            client.send(&hello).await;
+            // Someone on the network sends a copy from their own address.
+            let thief = Client::new(&f, &ticket, &key).await;
+            thief.send(&hello).await;
+            f.pump().await;
+
+            assert_eq!(f.sessions(), 1);
+            assert!(thief.datagrams().iter().all(|d| d[0] == secure::REFUSED));
+            assert!(matches!(client.packets()[..], [Packet::ClientAuthenticated]));
+        }
+
+        #[tokio::test]
+        async fn a_key_never_serves_two_sessions() {
+            let mut f = Fixture::new(false).await;
+            let first = connected(&mut f).await;
+            // Also not after the first one ended.
+            let id = f.server.clients.ids()[0];
+            f.server.udp.remove_client(&id);
+            f.server.clients.remove(id);
+
+            let mut again = Client::new(&f, &first.ticket, &[0; 32]).await;
+            again.secure = first.secure;
+            let hello = again.hello();
+            again.send(&hello).await;
+            f.pump().await;
+            assert_eq!(again.refusal(), Some(secure::REFUSED_USED));
+            assert_eq!(f.sessions(), 0);
+        }
+
+        #[tokio::test]
+        async fn faked_packets_do_not_disturb_a_session() {
+            let mut f = Fixture::new(false).await;
+            let mut client = connected(&mut f).await;
+            // These come from the client's address, as with IP spoofing.
+            let leave = client.channel.encode(&Packet::Leave.to_bytes(), PacketType::Unreliable);
+            client.send(&leave).await;
+            client.send(&[2]).await;
+            client.send(&[secure::SEALED; 60]).await;
+            let (ticket, key) = f.ticket();
+            let mut other = Client::new(&f, &ticket, &key).await;
+            let hello = other.hello();
+            client.send(&hello).await;
+            f.pump().await;
+            assert_eq!(f.server.clients.player_count(), 1);
+
+            let sealed = client.secure.seal(&leave);
+            client.send(&sealed).await;
+            f.pump().await;
+            assert_eq!(f.sessions(), 0, "the real one works");
+        }
+
+        #[tokio::test]
+        async fn a_ticket_with_a_key_is_refused_unencrypted() {
+            let mut f = Fixture::new(false).await;
+            let (ticket, key) = f.ticket();
+            let mut thief = Client::new(&f, &ticket, &key).await;
+            let packet = thief.auth_packet(ticket.as_bytes());
+            thief.send(&packet).await;
+            f.pump().await;
+            assert_eq!(f.sessions(), 0);
+
+            // The owner can still use it.
+            let mut owner = Client::new(&f, &ticket, &key).await;
+            let hello = owner.hello();
+            owner.send(&hello).await;
+            f.pump().await;
+            assert_eq!(f.server.clients.player_count(), 1);
+        }
+
+        #[tokio::test]
+        async fn tickets_without_a_key_still_work_unencrypted() {
+            let mut f = Fixture::new(false).await;
+            let ticket = f.signer.sign(&Fixture::request()).unwrap();
+            let mut client = Client::new(&f, &ticket, &[0; 32]).await;
+            let hello = client.hello();
+            client.send(&hello).await;
+            f.pump().await;
+            assert_eq!(client.refusal(), Some(secure::REFUSED_INVALID));
+
+            client.channel = Channel::new();
+            let packet = client.auth_packet(ticket.as_bytes());
+            client.send(&packet).await;
+            f.pump().await;
+            assert_eq!(f.server.clients.player_count(), 1);
+        }
+
+        #[tokio::test]
+        async fn an_unencrypted_session_does_not_block_an_encrypted_one() {
+            let mut f = Fixture::new(false).await;
+            let (ticket, key) = f.ticket();
+            let mut client = Client::new(&f, &ticket, &key).await;
+            client.send(&[0, 3]).await;
+            f.pump().await;
+            assert_eq!(f.sessions(), 1);
+            let hello = client.hello();
+            client.send(&hello).await;
+            f.pump().await;
+            assert_eq!((f.sessions(), f.server.clients.player_count()), (1, 1));
+        }
+
+        #[tokio::test]
+        async fn required_encryption_ignores_everything_else() {
+            let mut f = Fixture::new(true).await;
+            let ticket = f.signer.sign(&Fixture::request()).unwrap();
+            let mut client = Client::new(&f, &ticket, &[0; 32]).await;
+            let packet = client.auth_packet(ticket.as_bytes());
+            client.send(&packet).await;
+            f.pump().await;
+            assert_eq!(f.sessions(), 0);
+            assert!(client.datagrams().is_empty());
+        }
     }
 }

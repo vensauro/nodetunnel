@@ -2,7 +2,7 @@ use nodetunnel_protocol::packet::Packet;
 use crate::relay_client::events::RelayEvent;
 use std::cmp::PartialEq;
 use std::time::Duration;
-use nodetunnel_protocol::version;
+use nodetunnel_protocol::{secure, version};
 use crate::relay_client::error::RelayClientError;
 use crate::transport::client::{ClientEvent, ClientTransport};
 use crate::transport::common::{Channel};
@@ -12,6 +12,16 @@ enum ClientState {
     Connecting,
     Connected,
     Authenticated,
+}
+
+fn refusal_message(reason: u8) -> &'static str {
+    match reason {
+        secure::REFUSED_INVALID => "Invalid or expired ticket, or wrong session key",
+        secure::REFUSED_USED => "Ticket was already used",
+        secure::REFUSED_NO_TICKETS => "This relay does not accept tickets",
+        secure::REFUSED_FULL => "Server is full",
+        _ => "The relay refused the connection",
+    }
 }
 
 pub struct RelayClient {
@@ -58,9 +68,19 @@ impl RelayClient {
         }
 
         for event in events {
-            if let ClientEvent::PacketReceived { data, channel } = event {
-                let packet_events = self.handle_packet(data, channel)?;
-                relay_events.extend(packet_events);
+            match event {
+                ClientEvent::PacketReceived { data, channel } => {
+                    let packet_events = self.handle_packet(data, channel)?;
+                    relay_events.extend(packet_events);
+                }
+                // The same events as when the relay rejects a client later on.
+                ClientEvent::Refused { reason } => {
+                    relay_events.push(RelayEvent::Error {
+                        error_code: 401,
+                        error_message: refusal_message(reason).to_string(),
+                    });
+                    relay_events.push(RelayEvent::ForceDisconnect);
+                }
             }
         }
 
@@ -125,6 +145,7 @@ impl RelayClient {
         Ok(())
     }
 
+    /// `ticket` is empty on encrypted connections, which start with it.
     pub fn req_auth_ticket(&mut self, ticket: Vec<u8>) -> Result<(), RelayClientError> {
         self.send_packet(
             Packet::AuthenticateTicket {

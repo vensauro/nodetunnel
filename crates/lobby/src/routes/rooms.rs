@@ -3,6 +3,8 @@ use std::time::{Duration, Instant};
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::Json;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use nodetunnel_ticket::{Limits, RoomGrant, TicketRequest, Trust};
 use serde::Serialize;
 
@@ -31,6 +33,9 @@ pub struct Admission {
     relay_id: String,
     relay_address: String,
     ticket: String,
+    /// For `connect_with_ticket`, which encrypts the connection with it. Empty
+    /// if the relay doesn't support that.
+    session_key: String,
     expires_in: u64,
 }
 
@@ -84,7 +89,7 @@ async fn admit(state: &AppState, session: &Session, trust: Trust, target: Target
     }
     let kind = if matches!(room, RoomGrant::Join(_)) { "join" } else { "host" };
     let ttl = state.config.ticket_ttl_secs;
-    let ticket = state.signer.sign(&TicketRequest {
+    let request = TicketRequest {
         audience: target.relay_id.clone(),
         player: session.player_id.clone(),
         app: session.app.clone(),
@@ -92,8 +97,13 @@ async fn admit(state: &AppState, session: &Session, trust: Trust, target: Target
         trust,
         limits,
         ttl: Duration::from_secs(ttl),
-    }).map_err(|e| ApiError::Internal(format!("signing a ticket: {e}")))?;
+    };
+    let (ticket, session_key) = match &target.public_key {
+        Some(relay) => state.signer.sign_encrypted(&request, relay)
+            .map(|(ticket, key)| (ticket, URL_SAFE_NO_PAD.encode(key))),
+        None => state.signer.sign(&request).map(|ticket| (ticket, String::new())),
+    }.map_err(|e| ApiError::Internal(format!("signing a ticket: {e}")))?;
 
     state.count_action(session, "tickets", kind).await;
-    Ok(Json(Admission { relay_id: target.relay_id, relay_address: target.address, ticket, expires_in: ttl }))
+    Ok(Json(Admission { relay_id: target.relay_id, relay_address: target.address, ticket, session_key, expires_in: ttl }))
 }

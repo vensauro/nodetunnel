@@ -1,6 +1,6 @@
 # Player auth, tickets, limits and bans: design
 
-Status: milestones 1 to 5 are implemented (Dec 2026); the rest is a plan.
+Status: milestones 1 to 5 and 7 are implemented (Dec 2026); the rest is a plan.
 
 ## Problem
 
@@ -157,7 +157,7 @@ this room on this relay, for the next minute".
   | `lim` | Optional per-player limits (see Limits) |
   | `exp` | Expiry, about 60 s after issue |
   | `jti` | Unique ID. The relay rejects reuse until `exp`. |
-  | `key` | (later) UDP session key, encrypted to the relay's X25519 key |
+  | `key` | UDP session key, encrypted to the relay's X25519 key (see Encryption) |
 
 - **The client never holds a signing key.** Knowing the format doesn't let
   anyone forge a ticket; that needs the issuer's private key.
@@ -165,6 +165,46 @@ this room on this relay, for the next minute".
   trusted without sharing anything secret.
 - Key rotation: `TICKET_ISSUERS` can list several keys per issuer, and the
   lobby signs with the newest.
+
+### Encryption
+
+Connections made with a lobby's ticket are encrypted between the player and
+the relay. The relay reads the traffic, so this is not end-to-end.
+
+1. Each relay in `ticket` mode makes an X25519 key when it starts and sends
+   the public half in its heartbeats. It is never stored, so recorded traffic
+   can't be decrypted once the relay has restarted, even by someone who then
+   takes over the machine.
+2. With each ticket the lobby makes a random 32-byte session key. The player
+   gets it over HTTPS as `session_key`; the relay gets it in the ticket's `key`
+   claim, sealed with HPKE (RFC 9180) and bound to the `jti`.
+3. The client's first datagrams (`HELLO`) carry the ticket, a random value and
+   an encrypted packet. The relay checks the ticket, opens the key, decrypts
+   the packet, and only then creates a session.
+4. From then on every datagram, including acks and resends, is sealed with
+   ChaCha20-Poly1305: 25 bytes more each. Keys per direction come from the
+   session key and the client's random value (HKDF-SHA256), the nonce is a
+   counter, and repeated datagrams are dropped.
+
+The wire format is in `crates/protocol/src/secure.rs`.
+
+- A ticket with a `key` is refused on an unencrypted connection. Otherwise
+  someone reading the network could copy it and use it first. A copied
+  `HELLO` gives no access without the session key.
+- Packets from faked addresses can't disturb an encrypted session: what doesn't
+  decrypt is ignored.
+- `REQUIRE_ENCRYPTION=true` makes a relay ignore everything unencrypted, so
+  faked addresses can't fill its session table either.
+- The relay looks at 500 `HELLO`s per second at most, because each costs a
+  signature check. A flood above that slows new connections down; existing
+  ones are unaffected.
+- Refusals (`REFUSED`) can't be authenticated, since there is no shared key
+  yet. Someone who can read the traffic could fake one, or send a copied `HELLO`
+  first, and stop a connection from starting. They can't join or listen in.
+
+Not covered: `open` and `app_id` connections, which have no lobby to hand out
+keys (a Noise handshake is the option in the voice design), and sessions that
+survive a change of the player's address.
 
 ### Relay changes
 
@@ -253,7 +293,7 @@ var lobby := NodeTunnelLobby.new("https://lobby.example.com", APP_ID)
 await lobby.login_device()                       # anonymous, first provider
 # await lobby.login_steam()                      # with GodotSteam
 var room := await lobby.create_room()
-peer.connect_with_ticket(room.relay_address, room.ticket)
+peer.connect_with_ticket(room.relay_address, room.ticket, room.session_key)
 
 # Self-hosted relay or LAN: no lobby at all
 peer.connect_to_relay("192.168.0.10:8080", APP_ID)   # app_id or open mode
@@ -284,8 +324,8 @@ The lobby is a separate class. `NodeTunnelPeer` keeps working without it.
 5. **Steam provider** (done). `login_steam()` in the plugin, per-app Steam
    settings in the lobby's admin API.
 6. **`account` provider** (email + OAuth).
-7. **Ticket-carried session keys** for UDP encryption (ties into the voice
-   design's encryption milestone).
+7. **Ticket-carried session keys** (done). Connections with a lobby's ticket
+   are encrypted; `REQUIRE_ENCRYPTION` on relays.
 8. Epic, Play Integrity, App Attest, consoles as games need them.
 
 ## Decisions (Dec 2026)
@@ -301,9 +341,9 @@ The lobby is a separate class. `NodeTunnelPeer` keeps working without it.
   that data. Self-hosters run one more container; the compose file ships
   both.
 - **Tickets travel as a bytes field capped at 1024 bytes**, not a protocol
-  string (strings are capped at 256 bytes). A typical ticket is ~350 bytes,
-  and the whole `AUTHENTICATE_TICKET` packet stays under 1200 bytes, so it is
-  never fragmented.
+  string (strings are capped at 256 bytes). A typical ticket is ~350 bytes
+  (~600 with a session key), and the whole `AUTHENTICATE_TICKET` packet or
+  `HELLO` stays under 1200 bytes, so it is never fragmented.
 - **Rooms are learned from relays, not reported by hosts.** Relay
   heartbeats carry the room list (code, app, public, metadata, player
   count, host player), and are sent within a second of a change. The relay

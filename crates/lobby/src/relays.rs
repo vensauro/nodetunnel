@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
+use nodetunnel_ticket::RelayPublicKey;
 use serde::{Deserialize, Serialize};
 
 use crate::stats::UsageBatch;
@@ -32,6 +33,10 @@ pub struct Heartbeat {
     pub app_players: HashMap<String, usize>,
     #[serde(default)]
     pub usage: Option<UsageBatch>,
+    /// Where to encrypt session keys to. Missing from older relays, whose
+    /// players connect unencrypted.
+    #[serde(default)]
+    pub public_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -52,6 +57,7 @@ struct LiveRelay {
     players: usize,
     rooms: Vec<RelayRoom>,
     app_players: HashMap<String, usize>,
+    public_key: Option<RelayPublicKey>,
     last_seen: Instant,
 }
 
@@ -60,6 +66,8 @@ struct LiveRelay {
 pub struct Target {
     pub relay_id: String,
     pub address: String,
+    /// Set when the relay takes encrypted connections.
+    pub public_key: Option<RelayPublicKey>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -88,13 +96,14 @@ impl Relays {
         Ok(Self { fixed: map, live: RwLock::new(HashMap::new()), timeout })
     }
 
-    pub fn heartbeat(&self, hb: Heartbeat, now: Instant) {
+    pub fn heartbeat(&self, hb: Heartbeat, public_key: Option<RelayPublicKey>, now: Instant) {
         let mut live = self.live.write().expect("relays lock");
         live.insert(hb.relay_id, LiveRelay {
             address: hb.address,
             players: hb.players,
             rooms: hb.room_list,
             app_players: hb.app_players,
+            public_key,
             last_seen: now,
         });
     }
@@ -116,12 +125,12 @@ impl Relays {
 
         for (id, relay) in live.iter().filter(|(_, r)| self.is_up(r, now)) {
             if let Some(address) = self.address_of(id, Some(relay)) {
-                candidates.push((relay.players, Target { relay_id: id.clone(), address }));
+                candidates.push((relay.players, Target { relay_id: id.clone(), address, public_key: relay.public_key.clone() }));
             }
         }
         for (id, address) in &self.fixed {
             if !live.get(id).is_some_and(|r| self.is_up(r, now)) {
-                candidates.push((usize::MAX / 2, Target { relay_id: id.clone(), address: address.clone() }));
+                candidates.push((usize::MAX / 2, Target { relay_id: id.clone(), address: address.clone(), public_key: None }));
             }
         }
 
@@ -144,7 +153,7 @@ impl Relays {
         live.iter()
             .filter(|(_, r)| self.is_up(r, now))
             .find(|(_, r)| r.rooms.iter().any(|room| room.app == app && room.code == code))
-            .and_then(|(id, r)| Some(Target { relay_id: id.clone(), address: self.address_of(id, Some(r))? }))
+            .and_then(|(id, r)| Some(Target { relay_id: id.clone(), address: self.address_of(id, Some(r))?, public_key: r.public_key.clone() }))
     }
 
     /// Public rooms of `app` across every relay that is up.
@@ -187,6 +196,7 @@ mod tests {
             room_list: rooms,
             app_players: HashMap::new(),
             usage: None,
+            public_key: None,
         }
     }
 
@@ -199,8 +209,8 @@ mod tests {
         let relays = Relays::new(&[], Duration::from_secs(90)).unwrap();
         let now = Instant::now();
         assert_eq!(relays.pick(now), None);
-        relays.heartbeat(hb("busy", 50, vec![]), now);
-        relays.heartbeat(hb("quiet", 3, vec![]), now);
+        relays.heartbeat(hb("busy", 50, vec![]), None, now);
+        relays.heartbeat(hb("quiet", 3, vec![]), None, now);
         assert_eq!(relays.pick(now).unwrap().relay_id, "quiet");
         assert_eq!(relays.pick(now + Duration::from_secs(91)), None, "both timed out");
     }
@@ -211,7 +221,7 @@ mod tests {
         let now = Instant::now();
         assert_eq!(relays.pick(now).unwrap().address, "1.2.3.4:8080");
 
-        relays.heartbeat(hb("main", 10, vec![room("ABC123", "game", true)]), now);
+        relays.heartbeat(hb("main", 10, vec![room("ABC123", "game", true)]), None, now);
         assert_eq!(relays.find_room("game", "ABC123", now).unwrap().address, "1.2.3.4:8080");
     }
 
@@ -219,8 +229,8 @@ mod tests {
     fn rooms_are_found_per_app_and_listed_when_public() {
         let relays = Relays::new(&[], Duration::from_secs(90)).unwrap();
         let now = Instant::now();
-        relays.heartbeat(hb("r1", 2, vec![room("AAAAAA", "game", true), room("BBBBBB", "game", false)]), now);
-        relays.heartbeat(hb("r2", 2, vec![room("CCCCCC", "other", true)]), now);
+        relays.heartbeat(hb("r1", 2, vec![room("AAAAAA", "game", true), room("BBBBBB", "game", false)]), None, now);
+        relays.heartbeat(hb("r2", 2, vec![room("CCCCCC", "other", true)]), None, now);
 
         assert_eq!(relays.find_room("game", "BBBBBB", now).unwrap().relay_id, "r1");
         assert_eq!(relays.find_room("other", "AAAAAA", now), None);

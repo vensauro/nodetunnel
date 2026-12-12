@@ -561,3 +561,28 @@ async fn the_steam_key_never_comes_back_out() {
     let off = lobby_with(|c| { c.public_url.clear(); c.secrets_key.clear(); }).await;
     assert_eq!(off.set_steam(STEAM_KEY).await, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn relays_with_a_key_get_encrypted_session_keys() {
+    let lobby = lobby().await;
+    let (session, _) = lobby.session(&KeyPair::from_seed(Seed::generate())).await;
+    let relay = nodetunnel_ticket::RelayKey::generate().unwrap();
+
+    lobby.heartbeat(RELAY_TOKEN, relay_heartbeat(json!([]))).await;
+    let (_, room) = lobby.call("POST", "/v1/rooms", Some(&session), json!({})).await;
+    assert_eq!(room["session_key"], "", "older relay");
+
+    let mut hb = relay_heartbeat(json!([{ "code": "ROOM01", "app": "game", "public": true, "players": 1 }]));
+    hb["public_key"] = json!("nonsense");
+    assert_eq!(lobby.heartbeat(RELAY_TOKEN, hb.clone()).await, StatusCode::BAD_REQUEST);
+    hb["public_key"] = json!(relay.public_key());
+    assert_eq!(lobby.heartbeat(RELAY_TOKEN, hb).await, StatusCode::OK);
+
+    for path in ["/v1/rooms", "/v1/rooms/ROOM01/join"] {
+        let (status, room) = lobby.call("POST", path, Some(&session), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let ticket = (lobby.verifier_for)("relay-1").verify(room["ticket"].as_str().unwrap().as_bytes()).unwrap();
+        let key = relay.session_key(&ticket).unwrap();
+        assert_eq!(room["session_key"], B64.encode(key));
+    }
+}

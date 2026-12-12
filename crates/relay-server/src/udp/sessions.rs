@@ -1,4 +1,5 @@
 use crate::limits::{BandwidthLimiter, MAX_TRAFFIC_VIOLATIONS, TrafficLimits};
+use nodetunnel_protocol::secure::{SecureSession, SEALED_OVERHEAD};
 use paperudp::channel::Channel;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -16,6 +17,8 @@ pub struct ClientSession {
     pub id: u64,
     pub addr: SocketAddr,
     pub channel: Channel,
+    /// Set on encrypted connections, which take and send nothing else.
+    pub(crate) secure: Option<SecureSession>,
     pub last_heard_from: Instant,
 
     pub(crate) traffic: BandwidthLimiter,
@@ -30,6 +33,19 @@ pub struct ClientSession {
 }
 
 impl ClientSession {
+    /// The datagram to send for a paperudp packet.
+    pub(crate) fn seal(&mut self, packet: Vec<u8>) -> Vec<u8> {
+        match &mut self.secure {
+            Some(secure) => secure.seal(&packet),
+            None => packet,
+        }
+    }
+
+    /// Bytes `seal` adds.
+    pub(crate) fn seal_overhead(&self) -> u64 {
+        if self.secure.is_some() { SEALED_OVERHEAD as u64 } else { 0 }
+    }
+
     fn resend_budget_spent(&self) -> bool {
         self.resend_rounds > MAX_RESEND_ROUNDS
     }
@@ -69,7 +85,7 @@ impl ConnectionManager {
             return Some((s, false));
         }
 
-        if self.id_to_session.len() >= MAX_SESSIONS {
+        if self.is_full() {
             warn!(
                 "refusing a session for {}: at the {} session cap",
                 addr, MAX_SESSIONS
@@ -78,6 +94,14 @@ impl ConnectionManager {
         }
 
         Some((self.create_session(addr), true))
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.id_to_session.len() >= MAX_SESSIONS
+    }
+
+    pub fn get_by_addr(&mut self, addr: SocketAddr) -> Option<&mut ClientSession> {
+        self.id_to_session.get_mut(self.addr_to_id.get(&addr)?)
     }
 
     pub fn create_session(&mut self, addr: SocketAddr) -> &mut ClientSession {
@@ -89,6 +113,7 @@ impl ConnectionManager {
             id,
             addr,
             channel: Channel::new(),
+            secure: None,
             last_heard_from: now,
             traffic: BandwidthLimiter::per_second(
                 self.limits.client_bytes_per_sec,
@@ -148,7 +173,7 @@ impl ConnectionManager {
             session.resend_rounds += 1;
 
             for pkt in packets {
-                out.push((session.addr, pkt));
+                out.push((session.addr, session.seal(pkt)));
             }
         }
 

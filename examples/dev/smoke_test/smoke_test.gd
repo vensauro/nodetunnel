@@ -18,6 +18,7 @@ var relay: String
 var code_file: String
 var app_id := DEFAULT_APP_ID
 var ticket := ""
+var session_key := ""
 var lobby_url := ""
 var code := ""
 var peer: NodeTunnelPeer
@@ -57,7 +58,7 @@ func _run() -> void:
 
 	peer = NodeTunnelPeer.new()
 	peer.error.connect(_on_relay_error)
-	var err: Error = peer.connect_with_ticket(relay, ticket) if ticket else peer.connect_to_relay(relay, app_id)
+	var err: Error = peer.connect_with_ticket(relay, ticket, session_key) if ticket else peer.connect_to_relay(relay, app_id)
 	if err != OK:
 		_fail("connect failed: %s" % error_string(err))
 		return
@@ -128,6 +129,7 @@ func _get_ticket_from_lobby() -> bool:
 		return false
 	relay = room["relay_address"]
 	ticket = room["ticket"]
+	session_key = room["session_key"]
 	_log("lobby sent us to relay %s at %s" % [room["relay_id"], relay])
 	return true
 

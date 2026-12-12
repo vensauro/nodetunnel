@@ -15,6 +15,7 @@ license = "MIT"
 [workspace.dependencies]
 nodetunnel-protocol = { path = "crates/protocol" }
 nodetunnel-ticket = { path = "crates/ticket" }
+orion = "0.18.1"
 paperudp = { git = "https://github.com/NodeTunnel/paperudp" }
 thiserror = "2.0.17"
 tokio = { version = "1.48.0", features = ["full"] }
