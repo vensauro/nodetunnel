@@ -13,6 +13,10 @@ const MAX_SESSIONS: usize = 8192;
 pub const SESSION_LIMIT_REASON: &str = "Session limit reached";
 const TIMED_OUT_REASON: &str = "Connection timed out due being idle";
 
+/// How long a closed session keeps resending what the client has not acked,
+/// e.g. the `ForceDisconnect` that closed it.
+pub const CLOSING_GRACE: Duration = Duration::from_secs(3);
+
 pub struct ClientSession {
     pub id: u64,
     pub addr: SocketAddr,
@@ -30,6 +34,12 @@ pub struct ClientSession {
     /// Consecutive resends without the channel clearing.
     resend_rounds: u32,
     last_resend_at: Option<Instant>,
+
+    /// When the relay closed the session. A closing session belongs to no
+    /// client: it only resends and takes acks, until `reap_closing` removes it.
+    closing_since: Option<Instant>,
+    /// Closing, and the client has acked everything.
+    drained: bool,
 }
 
 impl ClientSession {
@@ -44,6 +54,10 @@ impl ClientSession {
     /// Bytes `seal` adds.
     pub(crate) fn seal_overhead(&self) -> u64 {
         if self.secure.is_some() { SEALED_OVERHEAD as u64 } else { 0 }
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing_since.is_some()
     }
 
     fn resend_budget_spent(&self) -> bool {
@@ -125,6 +139,8 @@ impl ConnectionManager {
             created: now,
             resend_rounds: 0,
             last_resend_at: None,
+            closing_since: None,
+            drained: false,
         };
 
         self.id_to_session.insert(id, session);
@@ -165,6 +181,11 @@ impl ConnectionManager {
                     .is_none_or(|t| now.duration_since(t) > interval)
                 {
                     session.resend_rounds = 0;
+                    // Nothing is sent after closing, so once the last send is
+                    // older than `interval` too, an empty round means all acked.
+                    if session.closing_since.is_some_and(|t| now.duration_since(t) > interval) {
+                        session.drained = true;
+                    }
                 }
                 continue;
             }
@@ -187,6 +208,11 @@ impl ConnectionManager {
         let mut expired = Vec::new();
 
         for (&id, session) in &mut self.id_to_session {
+            // Already dropped; `reap_closing` removes it.
+            if session.is_closing() {
+                continue;
+            }
+
             if session.traffic_budget_spent(&self.limits, now) {
                 warn!(
                     "dropping session {} ({}): {} bytes sent over {}s, {} reliable violations",
@@ -211,6 +237,31 @@ impl ConnectionManager {
         expired
     }
 
+    /// Closes a session the client was told to leave. It stays only to resend
+    /// what the client has not acked, so a lost `ForceDisconnect` still arrives.
+    pub fn close_session(&mut self, id: &u64) {
+        if let Some(session) = self.id_to_session.get_mut(id)
+            && session.closing_since.is_none()
+        {
+            session.closing_since = Some(Instant::now());
+        }
+    }
+
+    /// Removes closing sessions that are acked, given up on, or older than `grace`.
+    pub fn reap_closing(&mut self, grace: Duration) {
+        let now = Instant::now();
+        let done: Vec<u64> = self.id_to_session.values()
+            .filter(|s| s.closing_since.is_some_and(|t| {
+                s.drained || s.resend_budget_spent() || now.duration_since(t) > grace
+            }))
+            .map(|s| s.id)
+            .collect();
+
+        for id in done {
+            self.remove_session(&id);
+        }
+    }
+
     pub fn remove_session(&mut self, id: &u64) {
         if let Some(session) = self.id_to_session.remove(id) {
             self.addr_to_id.remove(&session.addr);
@@ -221,6 +272,7 @@ impl ConnectionManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use paperudp::packet::PacketType;
 
     fn manager() -> ConnectionManager {
         ConnectionManager::new(TrafficLimits {
@@ -276,6 +328,48 @@ mod tests {
 
         cm.expired_sessions(TIMEOUT);
         assert_eq!(cm.get_by_id(&id).unwrap().traffic_violations, 3);
+    }
+
+    #[test]
+    fn a_closing_session_is_reaped_after_the_grace_period() {
+        let mut cm = manager();
+        let id = cm.create_session("1.2.3.4:5000".parse().unwrap()).id;
+        cm.get_by_id(&id).unwrap().channel.encode(b"bye", PacketType::ReliableOrdered);
+        cm.close_session(&id);
+
+        cm.reap_closing(CLOSING_GRACE);
+        assert!(cm.get_by_id(&id).is_some(), "still unacked");
+
+        cm.get_by_id(&id).unwrap().closing_since = Some(Instant::now() - CLOSING_GRACE - Duration::from_millis(1));
+        cm.reap_closing(CLOSING_GRACE);
+        assert!(cm.get_by_id(&id).is_none());
+    }
+
+    #[test]
+    fn a_closing_session_with_nothing_unacked_goes_soon() {
+        let mut cm = manager();
+        let id = cm.create_session("1.2.3.4:5000".parse().unwrap()).id;
+        cm.close_session(&id);
+        let interval = Duration::from_millis(5);
+
+        cm.get_resends(interval);
+        cm.reap_closing(CLOSING_GRACE);
+        assert!(cm.get_by_id(&id).is_some(), "too early to tell");
+
+        std::thread::sleep(interval * 2);
+        cm.get_resends(interval);
+        cm.reap_closing(CLOSING_GRACE);
+        assert!(cm.get_by_id(&id).is_none());
+    }
+
+    #[test]
+    fn a_closing_session_does_not_expire_again() {
+        let mut cm = manager();
+        let id = cm.create_session("1.2.3.4:5000".parse().unwrap()).id;
+        cm.get_by_id(&id).unwrap().last_heard_from = Instant::now() - TIMEOUT * 2;
+        cm.close_session(&id);
+
+        assert!(cm.expired_sessions(TIMEOUT).is_empty());
     }
 
     #[test]

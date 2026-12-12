@@ -853,6 +853,36 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn a_lost_force_disconnect_is_resent_encrypted() {
+            let mut f = Fixture::new(true).await;
+            let mut client = connected(&mut f).await;
+            let id = f.server.clients.ids()[0];
+
+            DisconnectHandler::new(&mut f.server.udp, &mut f.server.clients, &mut f.server.apps)
+                .drop_client(id, "Kicked by host", "kicked").await;
+            assert_eq!(f.server.clients.player_count(), 0);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            // Lost on the way.
+            assert!(!client.datagrams().is_empty());
+
+            // A new hello from the same address doesn't replace the closing session.
+            let (ticket, key) = f.ticket();
+            let mut other = Client::new(&f, &ticket, &key).await;
+            let hello = other.hello();
+            client.send(&hello).await;
+            f.pump().await;
+            assert_eq!(f.sessions(), 0);
+            assert_eq!(f.server.udp.connection_manager.get_by_addr(client.socket.local_addr().unwrap()).unwrap().id, id);
+
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            f.server.udp.do_resends(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let packets = client.packets();
+            assert!(packets.iter().any(|p| matches!(p, Packet::Error { error_code: 401, .. })), "{packets:?}");
+            assert!(packets.iter().any(|p| matches!(p, Packet::ForceDisconnect)), "{packets:?}");
+        }
+
+        #[tokio::test]
         async fn a_ticket_with_a_key_is_refused_unencrypted() {
             let mut f = Fixture::new(false).await;
             let (ticket, key) = f.ticket();
