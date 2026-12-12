@@ -1,7 +1,9 @@
 [package]
-name = "nt_proto"
+name = "nodetunnel-protocol"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+license.workspace = true
 
 [dependencies]
-thiserror = "2.0.17"
+orion.workspace = true
+thiserror.workspace = true

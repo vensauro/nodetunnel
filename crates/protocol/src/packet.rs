@@ -1,6 +1,6 @@
+use crate::ids::*;
 use crate::error::ProtocolError;
-use crate::ids::{AUTHENTICATE, CLIENT_AUTHENTICATED, CONNECTED_TO_ROOM, CREATE_ROOM, ERROR_PACKET, FORCE_DISCONNECT, GAME_DATA, GET_ROOMS, JOIN_RES, JOIN_ROOM, KICK_PEER_REQ, PEER_JOINED, PEER_JOIN_ATTEMPT, PEER_LEFT, REQ_ROOMS, UPDATE_ROOM};
-use crate::serialize::{push_bool, push_i32, push_string, push_u64, push_vec_room_info, read_bool, read_i32, read_string, read_u64, read_vec_room_info};
+use crate::serialize::{push_bytes, read_bytes, MAX_TICKET_LEN, push_bool, push_i32, push_string, push_u64, push_vec_room_info, read_bool, read_i32, read_string, read_u64, read_vec_room_info};
 
 #[derive(Debug, Clone)]
 pub struct RoomInfo {
@@ -11,6 +11,7 @@ pub struct RoomInfo {
 #[derive(Debug, Clone)]
 pub enum Packet {
     Authenticate { app_id: String, version: String },
+    AuthenticateTicket { version: String, ticket: Vec<u8> },
     ClientAuthenticated,
     CreateRoom { is_public: bool, metadata: String },
     ReqRooms,
@@ -21,14 +22,54 @@ pub enum Packet {
     ConnectedToRoom { room_id: String, peer_id: i32 },
     PeerJoinAttempt { target_id: u64, metadata: String },
     PeerJoinedRoom { peer_id: i32 },
-    PeerLeftRoom { peer_id: i32, forced: bool },
-    KickPeerReq { peer_id: i32, forced: bool },
+    PeerLeftRoom { peer_id: i32 },
     GameData { from_peer: i32, data: Vec<u8> },
     ForceDisconnect,
-    Error { error_code: i32, error_message: String }
+    Error { error_code: i32, error_message: String },
+    Leave,
+    KickPeer { peer_id: i32 },
+    /// Kick, and refuse this player in this room until it closes. Host only.
+    BanPeer { peer_id: i32 },
 }
 
 impl Packet {
+    // Used by the server. GAME_DATA goes both ways. Server-only packets are rejected here.
+    pub fn from_client_bytes(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let Some(&packet_id) = bytes.first() else {
+            return Err(ProtocolError::EmptyPacket);
+        };
+
+        match packet_id {
+            AUTHENTICATE | AUTHENTICATE_TICKET | CREATE_ROOM | JOIN_ROOM | GAME_DATA | REQ_ROOMS
+            | UPDATE_ROOM | JOIN_RES | LEAVE | KICK_PEER | BAN_PEER => Self::from_bytes(bytes),
+
+            CLIENT_AUTHENTICATED | CONNECTED_TO_ROOM | PEER_JOINED | PEER_LEFT
+            | FORCE_DISCONNECT | ERROR_PACKET | GET_ROOMS | PEER_JOIN_ATTEMPT => {
+                Err(ProtocolError::UnexpectedDirection(packet_id))
+            }
+
+            _ => Err(ProtocolError::UnknownPacketType(packet_id)),
+        }
+    }
+
+    // Used by the client. GAME_DATA goes both ways. Client-only packets are rejected here.
+    pub fn from_server_bytes(bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let Some(&packet_id) = bytes.first() else {
+            return Err(ProtocolError::EmptyPacket);
+        };
+
+        match packet_id {
+            CLIENT_AUTHENTICATED | CONNECTED_TO_ROOM | PEER_JOINED | PEER_LEFT
+            | FORCE_DISCONNECT | ERROR_PACKET | GET_ROOMS | PEER_JOIN_ATTEMPT
+            | GAME_DATA => Self::from_bytes(bytes),
+
+            AUTHENTICATE | AUTHENTICATE_TICKET | CREATE_ROOM | JOIN_ROOM | REQ_ROOMS | UPDATE_ROOM
+            | JOIN_RES | LEAVE | KICK_PEER | BAN_PEER => Err(ProtocolError::UnexpectedDirection(packet_id)),
+
+            _ => Err(ProtocolError::UnknownPacketType(packet_id)),
+        }
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ProtocolError> {
         if bytes.is_empty() {
             return Err(ProtocolError::EmptyPacket);
@@ -42,6 +83,12 @@ impl Packet {
                 let (app_id, r) = read_string(rest)?;
                 let (version, _) = read_string(r)?;
                 Packet::Authenticate { app_id, version }
+            }
+
+            AUTHENTICATE_TICKET => {
+                let (version, r) = read_string(rest)?;
+                let (ticket, _) = read_bytes(r, MAX_TICKET_LEN)?;
+                Packet::AuthenticateTicket { version, ticket }
             }
 
             CLIENT_AUTHENTICATED => Packet::ClientAuthenticated,
@@ -84,15 +131,8 @@ impl Packet {
             }
 
             PEER_LEFT => {
-                let (peer_id, r) = read_i32(rest)?;
-                let (forced, _) = read_bool(r)?;
-                Packet::PeerLeftRoom { peer_id, forced }
-            }
-
-            KICK_PEER_REQ => {
-                let (peer_id, r) = read_i32(rest)?;
-                let (forced, _) = read_bool(r)?;
-                Packet::KickPeerReq { peer_id, forced }
+                let (peer_id, _) = read_i32(rest)?;
+                Packet::PeerLeftRoom { peer_id }
             }
 
             GAME_DATA => {
@@ -128,6 +168,18 @@ impl Packet {
                 Packet::JoinRes { target_id, room_id, allowed }
             }
 
+            LEAVE => Packet::Leave,
+
+            KICK_PEER => {
+                let (peer_id, _) = read_i32(rest)?;
+                Packet::KickPeer { peer_id }
+            }
+
+            BAN_PEER => {
+                let (peer_id, _) = read_i32(rest)?;
+                Packet::BanPeer { peer_id }
+            }
+
             _ => return Err(ProtocolError::UnknownPacketType(packet_id))
         })
     }
@@ -140,6 +192,12 @@ impl Packet {
                 buf.push(AUTHENTICATE);
                 push_string(&mut buf, app_id);
                 push_string(&mut buf, version);
+            }
+
+            Packet::AuthenticateTicket { version, ticket } => {
+                buf.push(AUTHENTICATE_TICKET);
+                push_string(&mut buf, version);
+                push_bytes(&mut buf, ticket);
             }
 
             Packet::ClientAuthenticated => {
@@ -197,16 +255,9 @@ impl Packet {
                 push_i32(&mut buf, *peer_id);
             }
 
-            Packet::KickPeerReq { peer_id, forced: force } => {
-                buf.push(KICK_PEER_REQ);
-                push_i32(&mut buf, *peer_id);
-                push_bool(&mut buf, *force)
-            }
-
-            Packet::PeerLeftRoom { peer_id, forced } => {
+            Packet::PeerLeftRoom { peer_id } => {
                 buf.push(PEER_LEFT);
                 push_i32(&mut buf, *peer_id);
-                push_bool(&mut buf, *forced);
             }
 
             Packet::GameData { from_peer: peer_id, data } => {
@@ -224,8 +275,76 @@ impl Packet {
                 push_i32(&mut buf, *error_code);
                 push_string(&mut buf, error_message);
             }
+
+            Packet::Leave => {
+                buf.push(LEAVE);
+            }
+
+            Packet::KickPeer { peer_id } => {
+                buf.push(KICK_PEER);
+                push_i32(&mut buf, *peer_id);
+            }
+
+            Packet::BanPeer { peer_id } => {
+                buf.push(BAN_PEER);
+                push_i32(&mut buf, *peer_id);
+            }
         }
 
         buf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_join_request() {
+        let packet = Packet::ReqJoin { room_id: "ABCDE".into(), metadata: "{}".into() };
+        let Packet::ReqJoin { room_id, metadata } = Packet::from_bytes(&packet.to_bytes()).unwrap() else {
+            panic!("wrong packet type");
+        };
+        assert_eq!(room_id, "ABCDE");
+        assert_eq!(metadata, "{}");
+    }
+
+    #[test]
+    fn round_trip_ticket() {
+        let ticket = vec![b'v'; 400];
+        let bytes = Packet::AuthenticateTicket { version: "1.0".into(), ticket: ticket.clone() }.to_bytes();
+        let Packet::AuthenticateTicket { version, ticket: got } = Packet::from_client_bytes(&bytes).unwrap() else {
+            panic!("wrong packet type");
+        };
+        assert_eq!(version, "1.0");
+        assert_eq!(got, ticket);
+    }
+
+    #[test]
+    fn ban_peer_is_client_to_server() {
+        let bytes = Packet::BanPeer { peer_id: 3 }.to_bytes();
+        assert!(matches!(Packet::from_client_bytes(&bytes), Ok(Packet::BanPeer { peer_id: 3 })));
+        assert!(matches!(Packet::from_server_bytes(&bytes), Err(ProtocolError::UnexpectedDirection(_))));
+    }
+
+    #[test]
+    fn oversized_ticket_is_rejected() {
+        let bytes = Packet::AuthenticateTicket { version: "1.0".into(), ticket: vec![0; MAX_TICKET_LEN + 1] }.to_bytes();
+        assert!(matches!(Packet::from_client_bytes(&bytes), Err(ProtocolError::TooLong { .. })));
+    }
+
+    #[test]
+    fn game_data_is_accepted_in_both_directions() {
+        let bytes = Packet::GameData { from_peer: 2, data: vec![1, 2, 3] }.to_bytes();
+        assert!(Packet::from_client_bytes(&bytes).is_ok());
+        assert!(Packet::from_server_bytes(&bytes).is_ok());
+    }
+
+    #[test]
+    fn direction_is_enforced() {
+        let from_server = Packet::ClientAuthenticated.to_bytes();
+        let from_client = Packet::Leave.to_bytes();
+        assert!(matches!(Packet::from_client_bytes(&from_server), Err(ProtocolError::UnexpectedDirection(_))));
+        assert!(matches!(Packet::from_server_bytes(&from_client), Err(ProtocolError::UnexpectedDirection(_))));
     }
 }

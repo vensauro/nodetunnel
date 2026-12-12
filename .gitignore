@@ -1,22 +1,22 @@
-# Godot 4+ specific ignores
+# Rust
+/target
+
+# Godot
 .godot/
 /android/
-*.uid
 
-# IDE
-.idea/
-
-# Built binaries
+# Built plugin binaries
 addons/nodetunnel/bin/*.so
 addons/nodetunnel/bin/*.dll
 addons/nodetunnel/bin/*.dylib
-addons/nodetunnel/bin/*.d
-addons/nodetunnel/bin/*.rlib
 
-# Rust build artifacts
-**/target
+# The dev project gets a copy of the addon from scripts/build.*
+examples/dev/addons/
 
-# MacOS
-**/.DS_Store
-
+# Relay server local config
+crates/relay-server/config.toml
 .env
+
+# IDE / OS
+.idea/
+**/.DS_Store

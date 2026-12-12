@@ -1,5 +1,8 @@
-mod error;
-mod ids;
+//! Wire protocol shared by the relay server and the Godot plugin.
+
+pub mod error;
+pub mod ids;
 pub mod packet;
-mod serialize;
+pub mod secure;
+pub mod serialize;
 pub mod version;

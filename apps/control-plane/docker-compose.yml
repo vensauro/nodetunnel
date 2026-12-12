@@ -1,0 +1,19 @@
+services:
+  control-plane:
+    build:
+      context: ../..
+      dockerfile: apps/control-plane/Dockerfile
+    image: godot-relay-control-plane:local
+    env_file:
+      - .env
+    environment:
+      CONTROL_PLANE_DB_FILE: /data/godot-relay.sqlite
+      PORT: 3000
+    ports:
+      - "3000:3000"
+    volumes:
+      - control_plane_data:/data
+    restart: unless-stopped
+
+volumes:
+  control_plane_data:
