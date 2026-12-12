@@ -10,8 +10,9 @@ addons/nodetunnel/bin/*.so
 addons/nodetunnel/bin/*.dll
 addons/nodetunnel/bin/*.dylib
 
-# The dev project gets a copy of the addon from scripts/build.*
+# The example projects get a copy of the addon from scripts/build.*
 examples/dev/addons/
+examples/starter/addons/
 
 # Relay server local config
 crates/relay-server/config.toml

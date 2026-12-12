@@ -22,8 +22,10 @@ mkdir -p addons/nodetunnel/bin
 cp -f "target/$profile/$lib" addons/nodetunnel/bin/
 echo "copied $lib ($profile) -> addons/nodetunnel/bin/"
 
-# The dev project gets a copy of the addon (examples/dev/addons is gitignored).
-mkdir -p examples/dev/addons
-rm -rf examples/dev/addons/nodetunnel
-cp -r addons/nodetunnel examples/dev/addons/
-echo "synced addons/nodetunnel -> examples/dev/addons/"
+# The example projects get a copy of the addon (their addons/ are gitignored).
+for project in examples/dev examples/starter; do
+  mkdir -p "$project/addons"
+  rm -rf "$project/addons/nodetunnel"
+  cp -r addons/nodetunnel "$project/addons/"
+  echo "synced addons/nodetunnel -> $project/addons/"
+done

@@ -1,0 +1,116 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://menu/menu.gd" id="1"]
+
+[node name="Menu" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1")
+
+[node name="Center" type="CenterContainer" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+
+[node name="Panel" type="PanelContainer" parent="Center"]
+layout_mode = 2
+
+[node name="Margin" type="MarginContainer" parent="Center/Panel"]
+layout_mode = 2
+theme_override_constants/margin_left = 20
+theme_override_constants/margin_top = 20
+theme_override_constants/margin_right = 20
+theme_override_constants/margin_bottom = 20
+
+[node name="Box" type="VBoxContainer" parent="Center/Panel/Margin"]
+custom_minimum_size = Vector2(420, 0)
+layout_mode = 2
+theme_override_constants/separation = 10
+
+[node name="Title" type="Label" parent="Center/Panel/Margin/Box"]
+layout_mode = 2
+theme_override_font_sizes/font_size = 28
+text = "NodeTunnel Starter"
+horizontal_alignment = 1
+
+[node name="NameEdit" type="LineEdit" parent="Center/Panel/Margin/Box"]
+unique_name_in_owner = true
+layout_mode = 2
+placeholder_text = "Your name"
+max_length = 24
+
+[node name="HostRow" type="HBoxContainer" parent="Center/Panel/Margin/Box"]
+layout_mode = 2
+
+[node name="HostPublic" type="Button" parent="Center/Panel/Margin/Box/HostRow"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+text = "Host public room"
+
+[node name="HostPrivate" type="Button" parent="Center/Panel/Margin/Box/HostRow"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+text = "Host private room"
+
+[node name="JoinRow" type="HBoxContainer" parent="Center/Panel/Margin/Box"]
+layout_mode = 2
+
+[node name="CodeEdit" type="LineEdit" parent="Center/Panel/Margin/Box/JoinRow"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+placeholder_text = "Room code"
+
+[node name="Join" type="Button" parent="Center/Panel/Margin/Box/JoinRow"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Join"
+
+[node name="RoomsRow" type="HBoxContainer" parent="Center/Panel/Margin/Box"]
+layout_mode = 2
+
+[node name="RoomsLabel" type="Label" parent="Center/Panel/Margin/Box/RoomsRow"]
+layout_mode = 2
+size_flags_horizontal = 3
+text = "Public rooms (double-click to join)"
+
+[node name="Refresh" type="Button" parent="Center/Panel/Margin/Box/RoomsRow"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Refresh"
+
+[node name="RoomList" type="ItemList" parent="Center/Panel/Margin/Box"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 160)
+layout_mode = 2
+
+[node name="Status" type="Label" parent="Center/Panel/Margin/Box"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 40)
+layout_mode = 2
+autowrap_mode = 3
+horizontal_alignment = 1
+
+[node name="ServerLabel" type="Label" parent="Center/Panel/Margin/Box"]
+layout_mode = 2
+text = "Server (leave the lobby empty to connect straight to the relay)"
+autowrap_mode = 3
+
+[node name="LobbyEdit" type="LineEdit" parent="Center/Panel/Margin/Box"]
+unique_name_in_owner = true
+layout_mode = 2
+placeholder_text = "Lobby URL, e.g. http://127.0.0.1:8090"
+
+[node name="RelayEdit" type="LineEdit" parent="Center/Panel/Margin/Box"]
+unique_name_in_owner = true
+layout_mode = 2
+placeholder_text = "Relay address, e.g. 127.0.0.1:8080"
