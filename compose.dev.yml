@@ -1,0 +1,71 @@
+# A lobby and a relay for developing a game on this machine:
+#   docker compose -f compose.dev.yml up --build
+#
+# Lobby:  http://127.0.0.1:8090   (app IDs "starter" and "smoke_test")
+# Relay:  127.0.0.1:8080          (lobby tickets, or direct with any app ID)
+#
+# The signing keys are made on the first start and kept in a volume.
+# Nothing here is fit for a public server: the tokens are fixed and the relay
+# accepts anyone. For that, see crates/lobby/docker-compose.yml.
+#
+# Players on other machines: set PUBLIC_HOST to this machine's LAN address,
+#   PUBLIC_HOST=192.168.1.20 docker compose -f compose.dev.yml up
+services:
+  keys:
+    image: nodetunnel-lobby:dev-local
+    build:
+      context: .
+      dockerfile: crates/lobby/Dockerfile
+    volumes:
+      - dev-keys:/keys
+    entrypoint: ["sh", "-c", "[ -s /keys/issuer.env ] || nodetunnel-ticket keygen > /keys/issuer.env"]
+
+  lobby:
+    image: nodetunnel-lobby:dev-local
+    depends_on:
+      keys:
+        condition: service_completed_successfully
+    ports:
+      - "8090:8090"
+    volumes:
+      - dev-keys:/keys:ro
+      - dev-lobby:/data
+    environment:
+      - ISSUER_NAME=lobby
+      - APPS=starter,smoke_test
+      - RELAY_TOKEN=dev-relay-token
+      - ADMIN_TOKEN=dev-admin-token
+      - RELAY_TIMEOUT_SECS=20
+      # Every name in the starter is a new device; allow plenty.
+      - NEW_DEVICES_PER_IP_PER_HOUR=1000
+      - LOGINS_PER_IP_PER_MINUTE=1000
+    entrypoint: ["sh", "-c", ". /keys/issuer.env && ISSUER_SECRET_KEY=\"$$secret\" exec lobby"]
+
+  relay:
+    image: nodetunnel-server:dev-local
+    build:
+      context: .
+      dockerfile: crates/relay-server/Dockerfile
+    depends_on:
+      keys:
+        condition: service_completed_successfully
+      lobby:
+        condition: service_started
+    ports:
+      - "8080:8080/udp"
+    volumes:
+      - dev-keys:/keys:ro
+    environment:
+      - UDP_BIND_ADDRESS=0.0.0.0:8080
+      - ALLOWED_VERSIONS=1.2.0_beta
+      - AUTH_MODES=ticket,open
+      - RELAY_ID=local
+      - PUBLIC_ADDRESS=${PUBLIC_HOST:-127.0.0.1}:8080
+      - HEARTBEAT_ENDPOINT=http://lobby:8090/v1/relays/heartbeat
+      - HEARTBEAT_TOKEN=dev-relay-token
+      - HEARTBEAT_INTERVAL_SECS=5
+    entrypoint: ["sh", "-c", ". /keys/issuer.env && TICKET_ISSUERS=\"lobby:$$public\" exec app"]
+
+volumes:
+  dev-keys:
+  dev-lobby:

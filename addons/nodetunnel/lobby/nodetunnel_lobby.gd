@@ -175,7 +175,15 @@ func _request(method: HTTPClient.Method, path: String, body: Variant = null) -> 
 	var tree := Engine.get_main_loop() as SceneTree
 	var http := HTTPRequest.new()
 	http.timeout = TIMEOUT_SEC
-	tree.root.add_child(http)
+	# Called from a _ready, the tree may still be adding nodes; wait for that.
+	tree.root.add_child.call_deferred(http)
+	for i in 3:
+		await tree.process_frame
+		if http.is_inside_tree():
+			break
+	if not http.is_inside_tree():
+		http.free()
+		return _fail("Lobby request failed: the scene tree is not running")
 
 	var headers := PackedStringArray(["Content-Type: application/json"])
 	if session:

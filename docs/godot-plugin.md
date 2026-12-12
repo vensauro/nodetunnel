@@ -27,11 +27,20 @@
 - Relay servers are a bulletproof way to connect behind NAT, but latency will always be higher than direct connection, and likely higher than a dedicated server.
 - NodeTunnel is built for session-based games (games like Lethal Company, Phasmophobia, etc.)
 
-### Installation
-1. Install NodeTunnel in the asset store: [https://store.godotengine.org/asset/androodev/nodetunnel/](https://store.godotengine.org/asset/androodev/nodetunnel/) (in Godot 4.7 or higher). Or download the latest release of NodeTunnel under [releases](https://github.com/NodeTunnel/godot-plugin/releases/latest)
-2. Download `nodetunnel.zip` if on Windows or Mac, **Linux users should download `nodetunnel.tar.gz`**
-3. Decompress the downloaded file and drag n' drop the `nodetunnel` folder into `res://addons` in Godot
-4. Make sure the NodeTunnel plugin is enabled in project settings
+### Quick start
+1. Start a relay and a lobby on your computer (needs Docker), from a clone of this repository:
+   ```
+   docker compose -f compose.dev.yml up --build
+   ```
+2. Download `nodetunnel-starter.zip` from the [latest release](https://github.com/vensauro/nodetunnel/releases/latest), unzip it and open it in Godot. It is a small 3D game with a menu, room codes, a room list, moving players, chat, kick and ban. See its [README](../examples/starter/README.md).
+3. Run two copies (Debug > Customize Run Instances) with different names, host in one and join with the code in the other.
+
+### Installation in your own project
+1. Download `nodetunnel.zip` (or `nodetunnel.tar` on Linux) from the [latest release](https://github.com/vensauro/nodetunnel/releases/latest).
+2. Unpack it and put the `nodetunnel` folder in `res://addons` of your project.
+3. Enable the NodeTunnel plugin in Project Settings > Plugins.
+
+This is a fork of [NodeTunnel](https://github.com/NodeTunnel). Its plugin and its public relays at nodetunnel.io run the original, which this fork no longer matches: use the plugin and relays from this repository together.
 
 ## Using NodeTunnel
 NodeTunnel's API is very easy to use. Because NodeTunnel integrates with Godot's high-level multiplayer API, converting your `ENetMultiplayerPeer` setup is super simple. All of your game logic
@@ -47,17 +56,14 @@ var peer: NodeTunnelPeer
 
 func _ready() -> void:
 	peer = NodeTunnelPeer.new()
-	peer.connect_to_relay("us-east.nodetunnel.io:8080", "my_random_app_id") # https://www.nodetunnel.io/
+	peer.connect_to_relay("127.0.0.1:8080", "my_app_id") # the relay from compose.dev.yml
 	multiplayer.multiplayer_peer = peer
 	
 	print("Authenticating")
 	await peer.authenticated
 	print("Authenticated!")
 ```
-*Note: If you are using the free relay server above, you need to go to https://www.nodetunnel.io/ to register an app_id. If you're hosing your own [NodeTunnelrelay server](https://github.com/NodeTunnel/relay-server), you can set up your own whitelist or permissions.*
-
-> [!TIP]
-> Hosting the relay server at `us-east.nodetunnel.io` has costs. I am happy to do it for free, but please consider a one time or recurring membership to [GitHub Sponsors (jonandrewdavis)](https://github.com/sponsors/jonandrewdavis) or [AndrooDev Patreon](https://www.patreon.com/cw/AndrooDev) to support it and NodeTunnel development. Thanks!
+*Note: which app IDs a relay accepts is up to whoever runs it: any in `open` mode, a list in `app_id` mode, and none in `ticket` mode, which needs a lobby (below). See [crates/relay-server](../crates/relay-server/README.md).*
 
 
 ### Hosting a Room
