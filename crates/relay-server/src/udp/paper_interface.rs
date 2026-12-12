@@ -124,7 +124,7 @@ impl PaperInterface {
                 return None;
             }
             // For a session that is gone.
-            secure::SEALED | secure::REFUSED => return None,
+            kind if secure::is_sealed(kind) || kind == secure::REFUSED => return None,
             _ if self.require_encryption => return None,
             _ => {}
         }
