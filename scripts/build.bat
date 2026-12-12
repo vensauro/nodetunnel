@@ -16,6 +16,8 @@ cargo build -p nodetunnel %FLAGS% || exit /b 1
 if not exist addons\nodetunnel\bin mkdir addons\nodetunnel\bin
 copy /Y target\%PROFILE%\nodetunnel.dll addons\nodetunnel\bin\ || exit /b 1
 
-if exist examples\dev\addons\nodetunnel rmdir /S /Q examples\dev\addons\nodetunnel
-xcopy /E /I /Y addons\nodetunnel examples\dev\addons\nodetunnel >nul
-echo Built %PROFILE% and synced addons\nodetunnel to examples\dev\addons\
+for %%P in (dev starter) do (
+  if exist examples\%%P\addons\nodetunnel rmdir /S /Q examples\%%P\addons\nodetunnel
+  xcopy /E /I /Y addons\nodetunnel examples\%%P\addons\nodetunnel >nul
+)
+echo Built %PROFILE% and synced addons\nodetunnel to examples\dev and examples\starter

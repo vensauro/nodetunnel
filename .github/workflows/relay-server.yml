@@ -5,8 +5,9 @@ on:
     branches: [ main, dev ]
     tags: [ 'v*.*.*' ]
     paths: [ 'crates/relay-server/**', 'crates/protocol/**', 'crates/ticket/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/relay-server.yml' ]
+  # No path filter: `dev` requires `check` and `docker`, and a required check
+  # that never starts blocks the merge.
   pull_request:
-    paths: [ 'crates/relay-server/**', 'crates/protocol/**', 'crates/ticket/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/relay-server.yml' ]
   workflow_dispatch:
 
 env:

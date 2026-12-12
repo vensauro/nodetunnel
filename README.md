@@ -4,6 +4,15 @@ Self-hosted relay for Godot's high-level multiplayer API: a Rust UDP relay
 server, a Rust GDExtension plugin, and a control plane. Hard fork of
 [NodeTunnel](https://github.com/NodeTunnel).
 
+## Making a game
+
+1. `docker compose -f compose.dev.yml up --build` starts a lobby and a relay
+   on this machine.
+2. Open [examples/starter](examples/starter/README.md) in Godot (run
+   `scripts/build.sh` or `scripts\build.bat` first to put the addon in it), or
+   download `nodetunnel-starter.zip` from the releases, which has it already.
+3. Run two copies, host in one and join with the room code in the other.
+
 ## Layout
 
 ```
@@ -13,7 +22,9 @@ crates/
   relay-server/            relay-server binary, Dockerfile, docker-compose, .env.example
   godot-plugin/            nodetunnel cdylib: NodeTunnelPeer GDExtension
 addons/nodetunnel/         the Godot addon shipped to games (.gdextension, plugin.cfg, bin/)
-examples/dev/              Godot project for developing the addon
+examples/dev/              Godot project for developing the addon (headless tests)
+examples/starter/          starter game: menu, rooms, players, chat; copy it to begin a game
+compose.dev.yml            lobby + relay for local development
 apps/control-plane/        dashboard: accounts, app IDs, relay app validation (Node)
 scripts/                   build.sh / build.bat: build the plugin and install it
 docs/                      plugin usage docs
