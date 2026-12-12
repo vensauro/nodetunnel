@@ -183,7 +183,8 @@ impl<'a> DisconnectHandler<'a> {
             &Packet::ForceDisconnect,
             TransferChannel::Reliable
         ).await;
-        self.udp.remove_client(&target_client);
+        // Not removed: the session must be able to resend these if they are lost.
+        self.udp.close_client(&target_client);
     }
 
     async fn send_err(&mut self, target_client: u64, msg: &str) {
@@ -334,6 +335,125 @@ mod tests {
 
         assert!(f.gd_in_room(OTHER_GD));
         assert!(f.clients.get(OTHER).is_some());
+    }
+
+    mod lost_packets {
+        use super::*;
+        use paperudp::channel::{Channel, DecodeResult};
+        use paperudp::packet::PacketType;
+        use tokio::net::UdpSocket;
+
+        /// A client on a real socket, holding the session with its ID.
+        struct Peer {
+            socket: UdpSocket,
+            channel: Channel,
+        }
+
+        impl Peer {
+            fn datagrams(&self) -> Vec<Vec<u8>> {
+                let mut buf = [0; 2048];
+                std::iter::from_fn(|| self.socket.try_recv(&mut buf).ok().map(|n| buf[..n].to_vec())).collect()
+            }
+
+            /// Takes `datagram` like the client would, acking it.
+            async fn receive(&mut self, datagram: &[u8], relay: std::net::SocketAddr) -> Vec<Packet> {
+                let DecodeResult::Reliable { payload, ack_packet, .. } = self.channel.decode(datagram) else {
+                    panic!("expected a reliable packet");
+                };
+                if let Some(ack) = ack_packet {
+                    self.socket.send_to(&ack, relay).await.unwrap();
+                }
+                payload.iter().map(|p| Packet::from_server_bytes(p).unwrap()).collect()
+            }
+        }
+
+        /// The fixture, with real sessions for its three clients.
+        async fn fixture() -> (Fixture, Vec<Peer>) {
+            let mut f = Fixture::new().await;
+            let mut peers = vec![];
+            for id in [HOST, PEER, OTHER] {
+                let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let session = f.udp.connection_manager.create_session(socket.local_addr().unwrap());
+                assert_eq!(session.id, id);
+                peers.push(Peer { socket, channel: Channel::new() });
+            }
+            (f, peers)
+        }
+
+        /// Lets the relay take what it was sent. Acks raise no events.
+        async fn pump(f: &mut Fixture) -> Vec<crate::udp::common::ServerEvent> {
+            let mut events = vec![];
+            while let Ok(more) = tokio::time::timeout(Duration::from_millis(50), f.udp.recv_events()).await {
+                events.extend(more.unwrap());
+            }
+            events
+        }
+
+        async fn resend(f: &mut Fixture) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            f.udp.do_resends(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        #[tokio::test]
+        async fn a_lost_force_disconnect_is_resent_until_acked() {
+            let (mut f, mut peers) = fixture().await;
+            let (app_id, room_id) = (f.app_id, f.room_id);
+            let relay = f.udp.socket.local_addr().unwrap();
+
+            f.handler().kick_peer(HOST, app_id, room_id, PEER_GD).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+
+            // The client and its room seat are gone right away.
+            assert!(f.clients.get(PEER).is_none());
+            assert!(!f.gd_in_room(PEER_GD));
+
+            // The error arrives, the force disconnect after it is lost.
+            let peer = &mut peers[1];
+            let sent = peer.datagrams();
+            assert_eq!(sent.len(), 2);
+            let first = peer.receive(&sent[0], relay).await;
+            assert!(matches!(&first[..], [Packet::Error { error_code: 401, .. }]), "{first:?}");
+            pump(&mut f).await;
+
+            resend(&mut f).await;
+            let resent = peers[1].datagrams();
+            assert_eq!(resent.len(), 1, "only what was not acked");
+            let packets = peers[1].receive(&resent[0], relay).await;
+            assert!(matches!(packets[..], [Packet::ForceDisconnect]), "{packets:?}");
+            assert!(f.udp.connection_manager.get_by_id(&PEER).is_some());
+
+            // Acked, so the session goes.
+            pump(&mut f).await;
+            resend(&mut f).await;
+            resend(&mut f).await;
+            assert!(peers[1].datagrams().is_empty());
+            assert!(f.udp.connection_manager.get_by_id(&PEER).is_none());
+        }
+
+        #[tokio::test]
+        async fn a_closing_session_takes_nothing_new() {
+            let (mut f, mut peers) = fixture().await;
+            let (app_id, room_id) = (f.app_id, f.room_id);
+            let relay = f.udp.socket.local_addr().unwrap();
+
+            f.handler().kick_peer(HOST, app_id, room_id, PEER_GD).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let peer = &mut peers[1];
+            peer.datagrams();
+
+            // Trying to come back from the same address is ignored, not answered.
+            let auth = Packet::Authenticate { app_id: "app".into(), version: "1".into() };
+            let datagram = peer.channel.encode(&auth.to_bytes(), PacketType::ReliableOrdered);
+            peer.socket.send_to(&datagram, relay).await.unwrap();
+            assert!(pump(&mut f).await.is_empty());
+            assert!(f.clients.get(PEER).is_none());
+            assert!(peers[1].datagrams().is_empty(), "not even acked");
+
+            // Nothing new goes out on it either.
+            let sent = f.udp.send(PEER, Packet::ForceDisconnect.to_bytes(), TransferChannel::Reliable, TrafficClass::Control).await;
+            assert_eq!(sent.unwrap(), 0);
+        }
     }
 
     #[tokio::test]

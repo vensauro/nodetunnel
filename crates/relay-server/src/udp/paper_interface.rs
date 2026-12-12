@@ -8,7 +8,7 @@ use paperudp::packet::PacketType;
 use tracing::{debug, error, warn};
 use crate::limits::{BandwidthLimiter, TrafficLimits, WIRE_OVERHEAD_ESTIMATE};
 use crate::udp::error::UdpError;
-use crate::udp::sessions::ConnectionManager;
+use crate::udp::sessions::{ConnectionManager, CLOSING_GRACE};
 use super::common::{ServerEvent, TrafficClass, TransferChannel};
 
 const MAX_RELIABLE_SEND_BYTES: usize = 16 * 1024;
@@ -141,6 +141,14 @@ impl PaperInterface {
     async fn handle_packet(&mut self, session_id: u64, packet: &[u8]) {
         let Some(session) = self.connection_manager.get_by_id(&session_id) else { return };
 
+        // The client was told to leave: only its acks still matter.
+        if session.is_closing() {
+            if packet.first() == Some(&PacketType::Ack.to_byte()) {
+                session.channel.decode(packet);
+            }
+            return;
+        }
+
         match session.channel.decode(packet) {
             DecodeResult::Unreliable { payload } => {
                 for p in payload {
@@ -261,7 +269,7 @@ impl PaperInterface {
         }
 
         let encoded = {
-            let Some(session) = self.connection_manager.get_by_id(&target) else {
+            let Some(session) = self.connection_manager.get_by_id(&target).filter(|s| !s.is_closing()) else {
                 return Ok(0);
             };
 
@@ -317,6 +325,8 @@ impl PaperInterface {
                 continue;
             }
         }
+
+        self.connection_manager.reap_closing(CLOSING_GRACE);
     }
 
     /// Charges acks and resends, which bypass `send`, against the daily control
@@ -345,5 +355,12 @@ impl PaperInterface {
 
     pub fn remove_client(&mut self, id: &u64) {
         self.connection_manager.remove_session(id);
+    }
+
+    /// Ends a client's session after its last packets, such as `ForceDisconnect`.
+    /// Unlike `remove_client`, those packets are still resent until the client
+    /// acks them or `CLOSING_GRACE` passes. Nothing new is sent or taken meanwhile.
+    pub fn close_client(&mut self, id: &u64) {
+        self.connection_manager.close_session(id);
     }
 }

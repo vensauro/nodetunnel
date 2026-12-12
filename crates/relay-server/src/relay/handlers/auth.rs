@@ -156,20 +156,24 @@ impl<'a> AuthHandler<'a> {
     /// so the remaining checks can answer over the encrypted connection.
     pub async fn handle_hello(&mut self, addr: SocketAddr, datagram: &[u8]) {
         let Some(hello) = Hello::parse(datagram) else { return };
-        let existing = self.udp.connection_manager.get_by_addr(addr).map(|s| (s.id, s.secure.is_some()));
-        // Opened by an earlier copy of this hello, or still in use. The client
-        // sends again, and that one goes to the session or finds it timed out.
-        if matches!(existing, Some((_, true))) {
+        let existing = self.udp.connection_manager.get_by_addr(addr)
+            .map(|s| (s.id, s.secure.is_some(), s.is_closing()));
+        // Opened by an earlier copy of this hello, still in use, or closing. The
+        // client sends again, and that one goes to the session or finds it gone.
+        if matches!(existing, Some((_, true, _))) {
             return;
         }
 
         match self.check_hello(&hello, datagram) {
             Ok((ticket, session, packet)) => {
                 // Anyone can fake an unencrypted session, so it doesn't block this one.
-                if let Some((old, _)) = existing {
+                if let Some((old, _, closing)) = existing {
                     self.udp.remove_client(&old);
-                    DisconnectHandler::new(self.udp, self.clients, self.apps)
-                        .handle_disconnect(old, "replaced").await;
+                    // A closing session's client is already gone.
+                    if !closing {
+                        DisconnectHandler::new(self.udp, self.clients, self.apps)
+                            .handle_disconnect(old, "replaced").await;
+                    }
                 }
                 let id = self.udp.accept_hello(addr, session, &packet).await;
                 self.clients.create(id);
@@ -349,8 +353,9 @@ impl<'a> AuthHandler<'a> {
     async fn force_disconnect(&mut self, target: u64) {
         self.send_packet(target, &Packet::ForceDisconnect, TransferChannel::Reliable)
             .await;
-        self.udp.remove_client(&target);
-        // No disconnect event fires for a removed session, so clean up here.
+        // Kept until the client acks, in case these are lost.
+        self.udp.close_client(&target);
+        // No disconnect event fires for a closed session, so clean up here.
         self.clients.remove(target);
     }
 }
