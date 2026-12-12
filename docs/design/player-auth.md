@@ -182,11 +182,52 @@ the relay. The relay reads the traffic, so this is not end-to-end.
    an encrypted packet. The relay checks the ticket, opens the key, decrypts
    the packet, and only then creates a session.
 4. From then on every datagram, including acks and resends, is sealed with
-   ChaCha20-Poly1305: 25 bytes more each. Keys per direction come from the
+   ChaCha20-Poly1305: 18 bytes more each. Keys per direction come from the
    session key and the client's random value (HKDF-SHA256), the nonce is a
    counter, and repeated datagrams are dropped.
 
-The wire format is in `crates/protocol/src/secure.rs`.
+```mermaid
+sequenceDiagram
+    participant R as Relay
+    participant L as Lobby
+    participant C as Client
+    R->>L: heartbeat with X25519 public key
+    C->>L: ask for a room (HTTPS)
+    L->>L: new session key, sealed to the relay's key with HPKE
+    L->>C: ticket (sealed key inside) + session_key
+    C->>R: HELLO: ticket, random, encrypted packet
+    R->>R: verify ticket, open key, decrypt
+    R-->>C: SEALED datagrams both ways
+```
+
+The wire format is in `crates/protocol/src/secure.rs`:
+
+```text
+paperudp packet          | type | header and payload ............ |
+                           0-3
+SEALED                   | 0x14+type | counter | encrypted header and payload | tag |
+                             1 byte    2 bytes                                  16 bytes
+```
+
+- The type byte of the paperudp packet is folded into SEALED's own, so it
+  isn't sent twice. Packets that don't start with 0 to 3 go as `WHOLE` (0x11),
+  one byte more.
+- Only the low 16 bits of the 64-bit counter are sent; the receiver takes the
+  full value closest to the highest it has seen, as QUIC does. The nonce uses
+  all 64 bits, so a wrong guess just fails to decrypt. It takes 32768 lost
+  datagrams in a row, long past the idle timeout.
+- The 16-byte tag stays whole: it is what makes forged or changed datagrams
+  fail.
+
+For comparison: WebRTC's SRTP adds about 10 to 20 bytes, DTLS 1.3 and QUIC
+about 20 to 30, WireGuard 32. On a 120-byte voice frame plus 28 bytes of IP
+and UDP headers, 18 bytes is 12%; on 400 bytes, 4%. Packing voice and state
+for the same tick into one datagram saves more than that, since each datagram
+saved is 46 bytes.
+
+Measured on a Ryzen 5 5600X, one core: sealing and opening take 0.4 to 1.3 µs
+for 40 to 400 bytes, a new connection about 100 µs (the HPKE open), and each
+encrypted session about 224 bytes of memory.
 
 - A ticket with a `key` is refused on an unencrypted connection. Otherwise
   someone reading the network could copy it and use it first. A copied
