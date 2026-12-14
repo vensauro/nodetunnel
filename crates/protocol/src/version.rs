@@ -1,1 +1,1 @@
-pub const PROTOCOL_VERSION: &str = "1.2.0_beta";
+pub const PROTOCOL_VERSION: &str = "1.3.0_beta";

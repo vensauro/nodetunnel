@@ -77,6 +77,11 @@ func _build_ui() -> void:
 
 	box.add_child(stats_label)
 
+	var back := Button.new()
+	back.text = "Back"
+	back.pressed.connect(func(): get_tree().change_scene_to_file("res://voice/voice_menu.tscn"))
+	box.add_child(back)
+
 	if not ProjectSettings.get_setting("audio/driver/enable_input"):
 		var warn := Label.new()
 		warn.text = "audio/driver/enable_input is off: the microphone won't work."

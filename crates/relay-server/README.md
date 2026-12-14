@@ -8,11 +8,11 @@ A lightweight, Rust-based relay server designed for Godot multiplayer games.
 cargo build --release -p relay-server
 
 #Linux
-RELAY_ID=LOCAL ALLOWED_VERSIONS=1.1.0_beta,1.2.0_beta UDP_BIND_ADDRESS=0.0.0.0:8080 ./target/release/relay-server
+RELAY_ID=LOCAL ALLOWED_VERSIONS=1.1.0_beta,1.3.0_beta UDP_BIND_ADDRESS=0.0.0.0:8080 ./target/release/relay-server
 
 #Windows
 set RELAY_ID=LOCAL
-set ALLOWED_VERSIONS=1.1.0_beta,1.2.0_beta
+set ALLOWED_VERSIONS=1.1.0_beta,1.3.0_beta
 set UDP_BIND_ADDRESS=0.0.0.0:8080
 target\release\relay-server.exe
 ```

@@ -17,3 +17,7 @@ pub const LEAVE: u8 = 15;
 pub const KICK_PEER: u8 = 16;
 pub const AUTHENTICATE_TICKET: u8 = 17;
 pub const BAN_PEER: u8 = 18;
+/// Client → relay, unreliable: one Opus frame from this player.
+pub const VOICE_FRAME: u8 = 19;
+/// Relay → client, unreliable: a frame from `speaker`, sent to everyone else in the room.
+pub const VOICE_FORWARD: u8 = 20;

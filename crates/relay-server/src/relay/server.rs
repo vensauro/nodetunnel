@@ -15,6 +15,7 @@ use crate::relay::handlers::auth::{AuthHandler, AuthState};
 use crate::relay::replay::ReplayCache;
 use crate::relay::handlers::disconnect::DisconnectHandler;
 use crate::relay::handlers::game_data::GameDataHandler;
+use crate::relay::handlers::voice::VoiceHandler;
 use crate::relay::handlers::joiner_keys;
 use crate::relay::handlers::room::RoomHandler;
 use crate::relay::revocations::{HeartbeatReply, Revocation, Revocations};
@@ -574,6 +575,13 @@ impl RelayServer {
                     &mut self.udp,
                     &mut self.apps,
                 ).route_game_data(from_client_id, client_app_id, client_room_id, *from_peer, data, channel).await;
+            }
+            Packet::VoiceFrame { seq, flags, opus } => {
+                VoiceHandler::new(
+                    &mut self.udp,
+                    &mut self.apps,
+                    &mut self.clients,
+                ).route_voice(from_client_id, client_app_id, client_room_id, *seq, *flags, opus).await;
             }
             _ => {
                 // TODO: should probably alert the client that they are in an unexpected state?

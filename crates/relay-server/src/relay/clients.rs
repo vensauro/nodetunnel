@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use nodetunnel_ticket::{Limits, RoomGrant, Ticket, Trust};
+use crate::relay::handlers::voice::VoiceRate;
 
 /// An enum to store different states that a client can be in.
 /// Defaults to `Connected`
@@ -37,6 +38,8 @@ pub struct Client {
     pub room_grant: RoomGrant,
     /// Limits from the ticket. Empty without a ticket.
     pub limits: Limits,
+    /// Voice packets sent this second.
+    pub voice_rate: VoiceRate,
 }
 
 #[derive(Clone, Debug)]

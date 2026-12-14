@@ -12,6 +12,7 @@ use godot::meta::ToGodot;
 use godot::obj::{Base, WithUserSignals};
 use nodetunnel_protocol::secure::SessionKey;
 use nodetunnel_protocol::serialize::{MAX_STRING_LEN, MAX_TICKET_LEN};
+use crate::peer_voice::{PeerVoice, VoiceSettings};
 use crate::relay_client::client::RelayClient;
 use crate::relay_client::events::RelayEvent;
 use crate::transport::client::ClientTransport;
@@ -43,7 +44,7 @@ enum Credential {
 
 #[derive(GodotClass)]
 #[class(tool, base=MultiplayerPeerExtension)]
-struct NodeTunnelPeer {
+pub(crate) struct NodeTunnelPeer {
     /// Code of the client's current room, or empty if in no room. Share it so others can join.
     #[var]
     room_id: GString,
@@ -56,6 +57,17 @@ struct NodeTunnelPeer {
     /// ```
     #[var]
     join_validation: Callable,
+    /// Sends this player's microphone to everyone in the room while in one.
+    /// Play other players with [NodeTunnelVoiceSpeaker] or
+    /// [NodeTunnelVoiceSpeaker3D]. Needs [code]audio/driver/enable_input[/code].
+    #[var]
+    voice_enabled: bool,
+    /// Sends a 440 Hz tone instead of the microphone, for testing.
+    #[var]
+    voice_test_tone: bool,
+    /// Opus bitrate for voice, in bits per second.
+    #[var]
+    voice_bitrate: i32,
 
     credential: Credential,
     unique_id: i32,
@@ -67,6 +79,7 @@ struct NodeTunnelPeer {
     relay_client: RelayClient,
     outgoing_queue: Vec<(i32, Vec<u8>, Channel)>,
     last_poll_time: Option<Instant>,
+    voice: PeerVoice,
     base: Base<MultiplayerPeerExtension>
 }
 
@@ -277,6 +290,23 @@ impl NodeTunnelPeer {
         }
     }
 
+    /// True while [param peer_id]'s voice is playing (they're talking, or
+    /// the last words are still coming out).
+    #[func]
+    pub(crate) fn is_peer_talking(&self, peer_id: i32) -> bool {
+        self.voice.is_talking(peer_id)
+    }
+
+    /// Voice counters: what this player sent ([code]sent[/code],
+    /// [code]skipped_silent[/code], [code]kbps[/code], [code]input_level[/code])
+    /// and, under [code]speakers[/code], each other player's jitter buffer
+    /// ([code]received[/code], [code]played[/code], [code]fec[/code],
+    /// [code]concealed[/code], [code]late[/code], [code]buffered_ms[/code]…).
+    #[func]
+    fn get_voice_stats(&self) -> VarDictionary {
+        self.voice.stats()
+    }
+
     // The relay drops any packet holding a string over MAX_STRING_LEN, so reject it here
     // instead of letting the send look like it worked.
     fn fits(field: &str, value: &str) -> bool {
@@ -360,6 +390,7 @@ impl NodeTunnelPeer {
                 }
             },
             RelayEvent::PeerLeftRoom { peer_id } => {
+                self.voice.peer_left(peer_id);
                 self.departed_peers.push(peer_id);
             },
             RelayEvent::GameDataReceived { channel, from_peer, data } => {
@@ -374,6 +405,11 @@ impl NodeTunnelPeer {
                     data
                 });
             },
+            RelayEvent::VoiceReceived { speaker, seq, opus } => {
+                if self.connection_status == ConnectionStatus::CONNECTED {
+                    self.voice.receive(speaker, seq, &opus);
+                }
+            }
             RelayEvent::ForceDisconnect => {
                 if self.connection_status != ConnectionStatus::DISCONNECTED {
                     godot_warn!("[NodeTunnel] Client was forcibly disconnected from relay");
@@ -405,6 +441,10 @@ impl IMultiplayerPeerExtension for NodeTunnelPeer {
             relay_client: RelayClient::new(),
             outgoing_queue: vec![],
             last_poll_time: None,
+            voice_enabled: false,
+            voice_test_tone: false,
+            voice_bitrate: 24_000,
+            voice: PeerVoice::default(),
             base,
         }
     }
@@ -519,6 +559,14 @@ impl IMultiplayerPeerExtension for NodeTunnelPeer {
                 }
             }
         }
+
+        let settings = VoiceSettings {
+            enabled: self.voice_enabled,
+            test_tone: self.voice_test_tone,
+            bitrate: self.voice_bitrate,
+        };
+        let in_room = self.connection_status == ConnectionStatus::CONNECTED;
+        self.voice.update(&settings, in_room, &mut self.relay_client);
     }
 
     fn close(&mut self) {
@@ -533,6 +581,7 @@ impl IMultiplayerPeerExtension for NodeTunnelPeer {
             }
         }
 
+        self.voice.clear();
         self.relay_client.disconnect();
         self.incoming_packets.clear();
         self.departed_peers.clear();
@@ -561,5 +610,16 @@ impl IMultiplayerPeerExtension for NodeTunnelPeer {
 
     fn get_connection_status(&self) -> ConnectionStatus {
         self.connection_status
+    }
+}
+
+impl NodeTunnelPeer {
+    /// Decodes the next 20 ms of [param peer_id]'s voice. False while they're quiet.
+    pub(crate) fn pull_voice(&mut self, peer_id: i32, out: &mut Vec<f32>) -> bool {
+        self.voice.pull(peer_id, out)
+    }
+
+    pub(crate) fn voice_receiver_stats(&self, peer_id: i32) -> VarDictionary {
+        self.voice.receiver_stats(peer_id)
     }
 }
