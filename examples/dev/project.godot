@@ -11,7 +11,7 @@ config_version=5
 [application]
 
 config/name="NodeTunnel Dev"
-run/main_scene="res://voice/loopback_demo.tscn"
+run/main_scene="res://voice/voice_menu.tscn"
 config/features=PackedStringArray("4.5")
 
 [editor_plugins]

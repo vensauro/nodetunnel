@@ -135,6 +135,13 @@ impl VoiceDecoder {
         Ok(())
     }
 
+    /// Recovers the frame before `next_packet` from the FEC data it carries.
+    pub fn decode_fec(&mut self, next_packet: &[u8], output: &mut Vec<f32>) -> Result<(), VoiceError> {
+        let n = self.opus.decode_float_to_slice(next_packet, &mut self.pcm48[..FRAME_SAMPLES], true)?;
+        self.resampler.process(&self.pcm48[..n], output);
+        Ok(())
+    }
+
     /// Fills in 20 ms for a packet that never arrived (packet loss concealment).
     pub fn conceal(&mut self, output: &mut Vec<f32>) -> Result<(), VoiceError> {
         let n = self.opus.decode_float_to_slice(&[], &mut self.pcm48[..FRAME_SAMPLES], false)?;

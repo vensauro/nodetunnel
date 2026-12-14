@@ -57,7 +57,7 @@ services:
       - dev-keys:/keys:ro
     environment:
       - UDP_BIND_ADDRESS=0.0.0.0:8080
-      - ALLOWED_VERSIONS=1.2.0_beta
+      - ALLOWED_VERSIONS=1.3.0_beta
       - AUTH_MODES=ticket,open
       - RELAY_ID=local
       - PUBLIC_ADDRESS=${PUBLIC_HOST:-127.0.0.1}:8080

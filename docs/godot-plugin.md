@@ -171,13 +171,45 @@ The `session_key` encrypts everything between the player and the relay, includin
 
 Tickets work once and expire after about a minute, so ask the lobby for a new one each time you connect. A lobby is never required: `connect_to_relay` keeps working with relays in `open` or `app_id` mode, for LAN and self-hosted play. Consider offering players "Official servers / Custom relay / LAN".
 
-### Voice Loopback (preview)
+### Voice Chat (preview)
 
-Voice chat is in progress. The first piece is `NodeTunnelVoiceLoopback`: it
-records the microphone, encodes it with Opus, decodes it and plays it back,
-with no network. Use it to hear how voice will sound and to try effects.
+Players in a room can talk to each other. Turn on **Audio > Driver > Enable
+Input** in the project settings, then turn voice on for the peer:
 
-Turn on **Audio > Driver > Enable Input** in the project settings, then:
+```gdscript
+peer.voice_enabled = true   # sends this player's microphone while in a room
+```
+
+Play each other player's voice with a speaker node. Use
+`NodeTunnelVoiceSpeaker3D` on their character's head for positional voice, or
+`NodeTunnelVoiceSpeaker` for voice without position. Set its `peer_id`; it
+finds the peer through `multiplayer.multiplayer_peer`:
+
+```gdscript
+# In the player scene, for players other than yourself:
+$Head/NodeTunnelVoiceSpeaker3D.peer_id = player_peer_id
+```
+
+Put effects on a speaker's bus to change how that player sounds (radio,
+monster, cave). `peer.is_peer_talking(id)` tells you who is talking, and
+`peer.get_voice_stats()` gives bitrate and, per player, frames played,
+recovered and concealed.
+
+How it works: the microphone is encoded with Opus (20 ms frames, about
+24 kbit/s) and sent unreliably to the relay, which forwards it to everyone
+else in the room. It never decodes it. Silence isn't sent. Each receiver
+holds a few frames in a jitter buffer. A lost frame is rebuilt from the
+next packet's error-correction data when it arrives, or concealed when it
+doesn't. Needs a relay that allows protocol `1.3.0_beta`.
+
+Set `peer.voice_test_tone = true` to send a 440 Hz tone instead of the
+microphone. Voice is sent from the game's main thread for now.
+
+### Voice Loopback
+
+`NodeTunnelVoiceLoopback` records the microphone, encodes it with Opus,
+decodes it and plays it back, with no network. Use it to hear how voice will
+sound and to try effects:
 
 ```gdscript
 var loopback := NodeTunnelVoiceLoopback.new()

@@ -7,6 +7,10 @@ pub const MAX_STRING_LEN: usize = 256;
 // Signed join tickets (see the nodetunnel-ticket crate). Keeps the packet under 1200 bytes.
 pub const MAX_TICKET_LEN: usize = 1024;
 
+/// Largest Opus frame a voice packet may carry. 20 ms at 24–32 kbit/s is
+/// 60–80 bytes; this leaves room for bursts and FEC.
+pub const MAX_VOICE_BYTES: usize = 400;
+
 // Two 4-byte lengths.
 pub const MIN_ROOM_INFO_BYTES: usize = 8;
 

@@ -2,6 +2,7 @@ pub mod auth;
 pub mod room;
 pub mod game_data;
 pub mod disconnect;
+pub mod voice;
 
 use crate::relay::clients::Clients;
 use crate::relay::rooms::BanKey;

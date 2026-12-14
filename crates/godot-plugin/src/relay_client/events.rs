@@ -11,6 +11,7 @@ pub enum RelayEvent {
     PeerJoinedRoom { peer_id: i32 },
     GameDataReceived { channel: Channel, from_peer: i32, data: Vec<u8> },
     PeerLeftRoom { peer_id: i32 },
+    VoiceReceived { speaker: i32, seq: u16, opus: Vec<u8> },
     ForceDisconnect,
     Error { error_code: i32, error_message: String },
 }

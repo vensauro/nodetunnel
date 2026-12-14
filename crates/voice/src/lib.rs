@@ -6,9 +6,13 @@
 //! mono samples at the game's mix rate.
 
 mod codec;
+mod jitter;
+mod receiver;
 mod resample;
 
 pub use codec::{DTX_MAX_BYTES, EncoderConfig, VoiceDecoder, VoiceEncoder, is_dtx};
+pub use jitter::{JitterBuffer, JitterStats, Pull};
+pub use receiver::VoiceReceiver;
 pub use resample::StreamResampler;
 
 /// Opus runs at 48 kHz.

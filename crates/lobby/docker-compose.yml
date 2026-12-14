@@ -37,7 +37,7 @@ services:
       - "8080:8080/udp"
     environment:
       - UDP_BIND_ADDRESS=0.0.0.0:8080
-      - ALLOWED_VERSIONS=${ALLOWED_VERSIONS:-1.2.0_beta}
+      - ALLOWED_VERSIONS=${ALLOWED_VERSIONS:-1.3.0_beta}
       - AUTH_MODES=ticket
       - TICKET_ISSUERS=lobby:${ISSUER_PUBLIC_KEY}
       - RELAY_ID=${RELAY_ID:-relay-1}

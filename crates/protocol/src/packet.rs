@@ -1,6 +1,6 @@
 use crate::ids::*;
 use crate::error::ProtocolError;
-use crate::serialize::{push_bytes, read_bytes, MAX_TICKET_LEN, push_bool, push_i32, push_string, push_u64, push_vec_room_info, read_bool, read_i32, read_string, read_u64, read_vec_room_info};
+use crate::serialize::{push_bytes, read_bytes, MAX_TICKET_LEN, MAX_VOICE_BYTES, push_bool, push_i32, push_string, push_u64, push_vec_room_info, read_bool, read_i32, read_string, read_u64, read_vec_room_info};
 
 #[derive(Debug, Clone)]
 pub struct RoomInfo {
@@ -30,6 +30,34 @@ pub enum Packet {
     KickPeer { peer_id: i32 },
     /// Kick, and refuse this player in this room until it closes. Host only.
     BanPeer { peer_id: i32 },
+    /// One 20 ms Opus frame. `seq` counts frames, including silent ones the
+    /// sender skipped, so receivers can tell a gap from a loss.
+    /// `flags` is reserved (0).
+    VoiceFrame { seq: u16, flags: u8, opus: Vec<u8> },
+    /// A `VoiceFrame` from `speaker`, stamped by the relay.
+    VoiceForward { speaker: i32, seq: u16, flags: u8, opus: Vec<u8> },
+}
+
+/// Reads `seq`, `flags` and the Opus payload that ends a voice packet.
+fn read_voice(bytes: &[u8]) -> Result<(u16, u8, Vec<u8>), ProtocolError> {
+    if bytes.len() < 3 {
+        return Err(ProtocolError::NotEnoughBytes(format!("for a voice header (have {})", bytes.len())));
+    }
+    let seq = u16::from_be_bytes([bytes[0], bytes[1]]);
+    let opus = &bytes[3..];
+    if opus.is_empty() {
+        return Err(ProtocolError::NotEnoughBytes("for an Opus frame (have 0)".into()));
+    }
+    if opus.len() > MAX_VOICE_BYTES {
+        return Err(ProtocolError::TooLong { len: opus.len(), max: MAX_VOICE_BYTES });
+    }
+    Ok((seq, bytes[2], opus.to_vec()))
+}
+
+fn push_voice(buf: &mut Vec<u8>, seq: u16, flags: u8, opus: &[u8]) {
+    buf.extend(seq.to_be_bytes());
+    buf.push(flags);
+    buf.extend(opus);
 }
 
 impl Packet {
@@ -41,10 +69,10 @@ impl Packet {
 
         match packet_id {
             AUTHENTICATE | AUTHENTICATE_TICKET | CREATE_ROOM | JOIN_ROOM | GAME_DATA | REQ_ROOMS
-            | UPDATE_ROOM | JOIN_RES | LEAVE | KICK_PEER | BAN_PEER => Self::from_bytes(bytes),
+            | UPDATE_ROOM | JOIN_RES | LEAVE | KICK_PEER | BAN_PEER | VOICE_FRAME => Self::from_bytes(bytes),
 
             CLIENT_AUTHENTICATED | CONNECTED_TO_ROOM | PEER_JOINED | PEER_LEFT
-            | FORCE_DISCONNECT | ERROR_PACKET | GET_ROOMS | PEER_JOIN_ATTEMPT => {
+            | FORCE_DISCONNECT | ERROR_PACKET | GET_ROOMS | PEER_JOIN_ATTEMPT | VOICE_FORWARD => {
                 Err(ProtocolError::UnexpectedDirection(packet_id))
             }
 
@@ -61,10 +89,10 @@ impl Packet {
         match packet_id {
             CLIENT_AUTHENTICATED | CONNECTED_TO_ROOM | PEER_JOINED | PEER_LEFT
             | FORCE_DISCONNECT | ERROR_PACKET | GET_ROOMS | PEER_JOIN_ATTEMPT
-            | GAME_DATA => Self::from_bytes(bytes),
+            | GAME_DATA | VOICE_FORWARD => Self::from_bytes(bytes),
 
             AUTHENTICATE | AUTHENTICATE_TICKET | CREATE_ROOM | JOIN_ROOM | REQ_ROOMS | UPDATE_ROOM
-            | JOIN_RES | LEAVE | KICK_PEER | BAN_PEER => Err(ProtocolError::UnexpectedDirection(packet_id)),
+            | JOIN_RES | LEAVE | KICK_PEER | BAN_PEER | VOICE_FRAME => Err(ProtocolError::UnexpectedDirection(packet_id)),
 
             _ => Err(ProtocolError::UnknownPacketType(packet_id)),
         }
@@ -180,6 +208,17 @@ impl Packet {
                 Packet::BanPeer { peer_id }
             }
 
+            VOICE_FRAME => {
+                let (seq, flags, opus) = read_voice(rest)?;
+                Packet::VoiceFrame { seq, flags, opus }
+            }
+
+            VOICE_FORWARD => {
+                let (speaker, r) = read_i32(rest)?;
+                let (seq, flags, opus) = read_voice(r)?;
+                Packet::VoiceForward { speaker, seq, flags, opus }
+            }
+
             _ => return Err(ProtocolError::UnknownPacketType(packet_id))
         })
     }
@@ -289,6 +328,17 @@ impl Packet {
                 buf.push(BAN_PEER);
                 push_i32(&mut buf, *peer_id);
             }
+
+            Packet::VoiceFrame { seq, flags, opus } => {
+                buf.push(VOICE_FRAME);
+                push_voice(&mut buf, *seq, *flags, opus);
+            }
+
+            Packet::VoiceForward { speaker, seq, flags, opus } => {
+                buf.push(VOICE_FORWARD);
+                push_i32(&mut buf, *speaker);
+                push_voice(&mut buf, *seq, *flags, opus);
+            }
         }
 
         buf
@@ -338,6 +388,36 @@ mod tests {
         let bytes = Packet::GameData { from_peer: 2, data: vec![1, 2, 3] }.to_bytes();
         assert!(Packet::from_client_bytes(&bytes).is_ok());
         assert!(Packet::from_server_bytes(&bytes).is_ok());
+    }
+
+    #[test]
+    fn voice_frame_round_trips_client_to_server() {
+        let bytes = Packet::VoiceFrame { seq: 65535, flags: 0, opus: vec![7; 60] }.to_bytes();
+        assert_eq!(bytes.len(), 1 + 2 + 1 + 60);
+        let Ok(Packet::VoiceFrame { seq, flags, opus }) = Packet::from_client_bytes(&bytes) else {
+            panic!("wrong packet type");
+        };
+        assert_eq!((seq, flags, opus), (65535, 0, vec![7; 60]));
+        assert!(matches!(Packet::from_server_bytes(&bytes), Err(ProtocolError::UnexpectedDirection(_))));
+    }
+
+    #[test]
+    fn voice_forward_carries_the_speaker() {
+        let bytes = Packet::VoiceForward { speaker: 3, seq: 9, flags: 0, opus: vec![1, 2] }.to_bytes();
+        let Ok(Packet::VoiceForward { speaker, seq, opus, .. }) = Packet::from_server_bytes(&bytes) else {
+            panic!("wrong packet type");
+        };
+        assert_eq!((speaker, seq, opus), (3, 9, vec![1, 2]));
+        assert!(matches!(Packet::from_client_bytes(&bytes), Err(ProtocolError::UnexpectedDirection(_))));
+    }
+
+    #[test]
+    fn bad_voice_frames_are_rejected() {
+        let oversized = Packet::VoiceFrame { seq: 0, flags: 0, opus: vec![0; MAX_VOICE_BYTES + 1] }.to_bytes();
+        assert!(matches!(Packet::from_client_bytes(&oversized), Err(ProtocolError::TooLong { .. })));
+        let empty = Packet::VoiceFrame { seq: 0, flags: 0, opus: vec![] }.to_bytes();
+        assert!(Packet::from_client_bytes(&empty).is_err());
+        assert!(Packet::from_client_bytes(&[crate::ids::VOICE_FRAME, 0]).is_err());
     }
 
     #[test]

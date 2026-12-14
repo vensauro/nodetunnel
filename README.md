@@ -65,7 +65,7 @@ through a real relay. The relay must allow app ID `smoke_test` and the
 plugin's protocol version:
 
 ```bash
-UDP_BIND_ADDRESS=0.0.0.0:18080 WHITELIST=smoke_test ALLOWED_VERSIONS=1.2.0_beta cargo run -p relay-server
+UDP_BIND_ADDRESS=0.0.0.0:18080 WHITELIST=smoke_test ALLOWED_VERSIONS=1.3.0_beta cargo run -p relay-server
 ```
 
 ```bash
@@ -85,9 +85,21 @@ the project's mix rate. Exits 0 on success.
 godot --headless --path examples/dev --script res://voice/loopback_test.gd
 ```
 
-To hear it, run `examples/dev` (its main scene is the loopback demo) with
-headphones on. It shows the microphone level, bitrate and estimated latency,
-and has a few effects to try on the decoded voice.
+Voice through a relay: host and client each send a test tone and check they
+hear the other's. The relay must allow app ID `voice_test`:
+
+```bash
+UDP_BIND_ADDRESS=0.0.0.0:18080 WHITELIST=voice_test ALLOWED_VERSIONS=1.3.0_beta cargo run -p relay-server
+```
+
+```bash
+godot --headless --path examples/dev --script res://voice/relay_voice_test.gd -- host 127.0.0.1:18080 /tmp/voice &
+godot --headless --path examples/dev --script res://voice/relay_voice_test.gd -- client 127.0.0.1:18080 /tmp/voice
+```
+
+To hear it, run `examples/dev` with headphones on. Its main scene offers the
+loopback demo (microphone level, bitrate, latency, effects) and a voice chat
+demo: run it in two windows, host in one and join with the code in the other.
 
 Plugin API: [docs/godot-plugin.md](docs/godot-plugin.md).
 Planned player auth, tickets, limits and bans: [docs/design/player-auth.md](docs/design/player-auth.md).

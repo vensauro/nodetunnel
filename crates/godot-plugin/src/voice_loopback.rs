@@ -1,22 +1,15 @@
 use std::collections::VecDeque;
-use std::f32::consts::TAU;
 use std::time::Instant;
 
-use godot::builtin::{PackedVector2Array, StringName, VarDictionary, Vector2};
-use godot::classes::{
-    AudioEffectCapture, AudioServer, AudioStreamGenerator, AudioStreamGeneratorPlayback,
-    AudioStreamMicrophone, AudioStreamPlayer, INode, Node, ProjectSettings,
-};
-use godot::classes::audio_server::SpeakerMode;
+use godot::builtin::{StringName, VarDictionary};
+use godot::classes::{AudioServer, AudioStreamGeneratorPlayback, AudioStreamPlayer, INode, Node};
 use godot::global::{godot_error, godot_warn, Error};
-use godot::meta::ToGodot;
-use godot::obj::{Base, Gd, NewAlloc, NewGd, Singleton, WithBaseField};
+use godot::obj::{Base, Gd, NewAlloc, Singleton, WithBaseField};
 use godot::prelude::{godot_api, GodotClass};
 use nodetunnel_voice::{is_dtx, EncoderConfig, VoiceDecoder, VoiceEncoder};
 
-/// Pitch of the test tone.
-const TONE_HZ: f32 = 440.0;
-const TONE_AMPLITUDE: f32 = 0.3;
+use crate::voice_io::{make_generator, smooth, GeneratorSink, Meter, MicInput, TONE_HZ};
+
 /// Audio queued before playback starts, and again after it ran dry.
 const PREFILL_MS: f32 = 40.0;
 /// Longest the playback queue may grow before old audio is dropped.
@@ -74,27 +67,11 @@ pub struct NodeTunnelVoiceLoopback {
     base: Base<Node>,
 }
 
-/// Where the voice comes from.
-enum Source {
-    /// [code]AudioServer.get_input_frames[/code] (Godot 4.6+): the raw
-    /// microphone, untouched by buses and speaker layout.
-    Direct,
-    /// AudioStreamMicrophone into a bus with an AudioEffectCapture (older Godot).
-    /// Godot runs bus effects once per speaker pair, so with surround output
-    /// the capture gets the same mix several times over.
-    Capture { capture: Gd<AudioEffectCapture>, player: Gd<AudioStreamPlayer> },
-    Tone { phase: f32, carry: f64 },
-}
-
 struct Running {
     mix_rate: u32,
-    /// Rate of the samples `source` gives, which the encoder resamples from.
-    input_rate: u32,
-    source: Source,
+    mic: MicInput,
     speaker: Gd<AudioStreamPlayer>,
-    playback: Gd<AudioStreamGeneratorPlayback>,
-    /// The generator's ring buffer size, which Godot rounds up to a power of two.
-    generator_capacity: usize,
+    sink: GeneratorSink,
     encoder: VoiceEncoder,
     decoder: VoiceDecoder,
     input: Vec<f32>,
@@ -111,19 +88,14 @@ struct Stats {
     dtx_packets: u64,
     bytes: u64,
     input_frames: u64,
-    decoded_frames: u64,
     dropped_frames: u64,
     pushed_frames: u64,
     underruns: u64,
     codec_us: u64,
-    /// Smoothed frames read from the capture per game frame.
+    /// Smoothed frames read from the microphone per game frame.
     capture_chunk: f32,
     input_rms: f32,
-    output_rms: f32,
-    /// Output frequency from zero crossings, for the headless test.
-    crossings: u64,
-    crossing_frames: u64,
-    last_sample: f32,
+    output: Meter,
 }
 
 #[godot_api]
@@ -153,35 +125,29 @@ impl NodeTunnelVoiceLoopback {
         if self.running.is_some() {
             return Error::OK;
         }
-        let mut server = AudioServer::singleton();
-        let mix_rate = server.get_mix_rate().round() as u32;
-        if mix_rate == 0 {
-            godot_error!("[NodeTunnel] Audio mix rate is 0; is the audio driver running?");
-            return Error::ERR_UNAVAILABLE;
-        }
-
-        if server.get_bus_index(&self.output_bus) < 0 {
+        if AudioServer::singleton().get_bus_index(&self.output_bus) < 0 {
             godot_warn!("[NodeTunnel] Output bus {} doesn't exist; using Master", self.output_bus);
         }
 
-        let (source, input_rate) = match self.open_source(&mut server, mix_rate) {
-            Ok(x) => x,
+        let tone = self.test_tone.then_some(TONE_HZ);
+        let input_bus = self.input_bus.clone();
+        let mut parent = self.base().clone().upcast::<Node>();
+        let mic = match MicInput::open(tone, &input_bus, &mut parent) {
+            Ok(mic) => mic,
             Err(e) => return e,
         };
 
+        let (generator, mix_rate) = make_generator(GENERATOR_BUFFER_SEC);
         let config = EncoderConfig { bitrate: self.bitrate.max(0) as u32, ..Default::default() };
-        let (encoder, decoder) = match (VoiceEncoder::new(input_rate, config), VoiceDecoder::new(mix_rate)) {
+        let (encoder, decoder) = match (VoiceEncoder::new(mic.rate(), config), VoiceDecoder::new(mix_rate)) {
             (Ok(e), Ok(d)) => (e, d),
             (Err(e), _) | (_, Err(e)) => {
                 godot_error!("[NodeTunnel] Could not create the Opus codec: {}", e);
-                close_source(source);
+                mic.close();
                 return Error::FAILED;
             }
         };
 
-        let mut generator = AudioStreamGenerator::new_gd();
-        generator.set_mix_rate(mix_rate as f32);
-        generator.set_buffer_length(GENERATOR_BUFFER_SEC);
         let mut speaker = AudioStreamPlayer::new_alloc();
         speaker.set_name("Speaker");
         speaker.set_stream(&generator);
@@ -194,25 +160,26 @@ impl NodeTunnelVoiceLoopback {
         else {
             godot_error!("[NodeTunnel] Could not get the generator playback");
             speaker.queue_free();
-            close_source(source);
+            mic.close();
             return Error::FAILED;
         };
-        let generator_capacity = playback.get_frames_available().max(0) as usize;
 
         self.running = Some(Running {
             mix_rate,
-            input_rate,
-            source,
+            mic,
             speaker,
-            playback,
-            generator_capacity,
+            sink: GeneratorSink::new(playback, mix_rate),
             encoder,
             decoder,
             input: Vec::new(),
             decoded: Vec::new(),
             queue: VecDeque::new(),
             prefilling: true,
-            stats: Stats { started: Some(Instant::now()), ..Default::default() },
+            stats: Stats {
+                started: Some(Instant::now()),
+                output: Meter::new(SETTLE_MS * mix_rate as u64 / 1000),
+                ..Default::default()
+            },
         });
         Error::OK
     }
@@ -222,7 +189,7 @@ impl NodeTunnelVoiceLoopback {
     fn stop(&mut self) {
         if let Some(mut running) = self.running.take() {
             running.speaker.queue_free();
-            close_source(running.source);
+            running.mic.close();
         }
     }
 
@@ -240,12 +207,13 @@ impl NodeTunnelVoiceLoopback {
     /// Level of the decoded voice, 0 to 1 (RMS, smoothed).
     #[func]
     fn get_output_level(&self) -> f32 {
-        self.running.as_ref().map_or(0.0, |r| r.stats.output_rms)
+        self.running.as_ref().map_or(0.0, |r| r.stats.output.rms)
     }
 
     /// Counters and the latency estimate, all in a dictionary:
     ///
-    /// - [code]mix_rate[/code]: the project's audio rate, which the voice is resampled from and to.
+    /// - [code]mix_rate[/code], [code]input_rate[/code]: the rates the voice is resampled to and from.
+    /// - [code]source[/code]: [code]"microphone"[/code], [code]"microphone (capture effect)"[/code] or [code]"test tone"[/code].
     /// - [code]packets[/code], [code]dtx_packets[/code]: Opus packets made, and how many were silence.
     /// - [code]kbps[/code]: average bitrate, counting what a network would send (no DTX packets).
     /// - [code]avg_packet_bytes[/code]: average size of a non-silent packet.
@@ -266,23 +234,15 @@ impl NodeTunnelVoiceLoopback {
         };
         let s = &r.stats;
         let rate = r.mix_rate as f32;
-        let seconds = s.input_frames as f32 / r.input_rate as f32;
+        let seconds = s.input_frames as f32 / r.mic.rate() as f32;
         let sent = s.packets - s.dtx_packets;
         let latency = r.latency();
         d.set("mix_rate", r.mix_rate);
-        d.set("input_rate", r.input_rate);
-        d.set(
-            "source",
-            match r.source {
-                Source::Direct => "microphone",
-                Source::Capture { .. } => "microphone (capture effect)",
-                Source::Tone { .. } => "test tone",
-            },
-        );
+        d.set("input_rate", r.mic.rate());
+        d.set("source", r.mic.label());
         d.set("seconds", seconds);
-        let wall = s.started.map_or(0.0, |t| t.elapsed().as_secs_f32());
-        d.set("wall_seconds", wall);
-        d.set("played_ms", s.pushed_frames.saturating_sub(r.generator_queued() as u64) as f32 * 1000.0 / rate);
+        d.set("wall_seconds", s.started.map_or(0.0, |t| t.elapsed().as_secs_f32()));
+        d.set("played_ms", s.pushed_frames.saturating_sub(r.sink.queued() as u64) as f32 * 1000.0 / rate);
         d.set("packets", s.packets as i64);
         d.set("dtx_packets", s.dtx_packets as i64);
         d.set("kbps", if seconds > 0.0 { s.bytes as f32 * 8.0 / seconds / 1000.0 } else { 0.0 });
@@ -291,15 +251,12 @@ impl NodeTunnelVoiceLoopback {
             "codec_ms_per_second",
             if seconds > 0.0 { s.codec_us as f32 / 1000.0 / seconds } else { 0.0 },
         );
-        d.set("decoded_ms", s.decoded_frames as f32 * 1000.0 / rate);
+        d.set("decoded_ms", s.output.frames as f32 * 1000.0 / rate);
         d.set("dropped_ms", s.dropped_frames as f32 * 1000.0 / rate);
         d.set("underruns", s.underruns as i64);
         d.set("input_level", s.input_rms);
-        d.set("output_level", s.output_rms);
-        d.set(
-            "output_hz",
-            if s.crossing_frames > 0 { s.crossings as f32 * rate / s.crossing_frames as f32 } else { 0.0 },
-        );
+        d.set("output_level", s.output.rms);
+        d.set("output_hz", s.output.hz(r.mix_rate));
         d.set("capture_ms", latency.capture);
         d.set("frame_ms", latency.frame);
         d.set("codec_ms", latency.codec);
@@ -326,7 +283,12 @@ impl Latency {
 
 impl Running {
     fn step(&mut self, delta: f64) {
-        self.read_input(delta);
+        self.input.clear();
+        self.mic.read(delta, &mut self.input);
+        let stats = &mut self.stats;
+        stats.input_frames += self.input.len() as u64;
+        stats.capture_chunk = smooth(stats.capture_chunk, self.input.len() as f32, 0.05);
+        stats.input_rms = smooth(stats.input_rms, crate::voice_io::rms(&self.input), 0.2);
 
         let started = Instant::now();
         let Self { encoder, decoder, input, decoded, stats, .. } = self;
@@ -350,64 +312,8 @@ impl Running {
         }
         stats.codec_us += started.elapsed().as_micros() as u64;
 
-        self.measure_output();
+        self.stats.output.add(&self.decoded);
         self.play();
-    }
-
-    fn read_input(&mut self, delta: f64) {
-        self.input.clear();
-        let rate = self.input_rate;
-        match &mut self.source {
-            Source::Direct => {
-                let mut server = AudioServer::singleton();
-                let available = server.call("get_input_frames_available", &[]).to::<i32>();
-                if available > 0 {
-                    let frames = server
-                        .call("get_input_frames", &[available.to_variant()])
-                        .to::<PackedVector2Array>();
-                    self.input.extend(frames.as_slice().iter().map(|v| (v.x + v.y) * 0.5));
-                }
-            }
-            Source::Capture { capture, .. } => {
-                let available = capture.get_frames_available();
-                if available > 0 {
-                    let frames = capture.get_buffer(available);
-                    self.input.extend(frames.as_slice().iter().map(|v| (v.x + v.y) * 0.5));
-                }
-            }
-            Source::Tone { phase, carry } => {
-                *carry += delta * rate as f64;
-                let n = *carry as usize;
-                *carry -= n as f64;
-                let step = TAU * TONE_HZ / rate as f32;
-                for _ in 0..n {
-                    self.input.push(TONE_AMPLITUDE * phase.sin());
-                    *phase = (*phase + step) % TAU;
-                }
-            }
-        }
-        let stats = &mut self.stats;
-        stats.input_frames += self.input.len() as u64;
-        stats.capture_chunk = smooth(stats.capture_chunk, self.input.len() as f32, 0.05);
-        stats.input_rms = smooth(stats.input_rms, rms(&self.input), 0.2);
-    }
-
-    fn measure_output(&mut self) {
-        let stats = &mut self.stats;
-        stats.decoded_frames += self.decoded.len() as u64;
-        if !self.decoded.is_empty() {
-            stats.output_rms = smooth(stats.output_rms, rms(&self.decoded), 0.2);
-        }
-        if stats.decoded_frames < SETTLE_MS * self.mix_rate as u64 / 1000 {
-            return;
-        }
-        for &s in &self.decoded {
-            if stats.last_sample < 0.0 && s >= 0.0 {
-                stats.crossings += 1;
-            }
-            stats.last_sample = s;
-        }
-        stats.crossing_frames += self.decoded.len() as u64;
     }
 
     fn play(&mut self) {
@@ -420,7 +326,7 @@ impl Running {
             self.stats.dropped_frames += extra as u64;
         }
 
-        let queued_in_generator = self.generator_queued();
+        let queued_in_generator = self.sink.queued();
         if queued_in_generator == 0 && !self.prefilling && self.queue.is_empty() {
             self.stats.underruns += 1;
             self.prefilling = true;
@@ -432,127 +338,21 @@ impl Running {
             self.prefilling = false;
         }
 
-        let room = self.playback.get_frames_available().max(0) as usize;
-        let n = room.min(self.queue.len());
-        if n == 0 {
-            return;
-        }
-        let frames: PackedVector2Array =
-            self.queue.drain(..n).map(|s| Vector2::new(s, s)).collect();
-        self.playback.push_buffer(&frames);
+        let n = self.sink.push(self.queue.iter().copied());
+        self.queue.drain(..n);
         self.stats.pushed_frames += n as u64;
-    }
-
-    /// Frames in the generator that haven't played yet.
-    fn generator_queued(&self) -> usize {
-        self.generator_capacity.saturating_sub(self.playback.get_frames_available().max(0) as usize)
     }
 
     fn latency(&self) -> Latency {
         let rate = self.mix_rate as f32;
         Latency {
             // Samples wait half a game frame on average before being read.
-            capture: self.stats.capture_chunk * 0.5 * 1000.0 / self.input_rate as f32,
+            capture: self.stats.capture_chunk * 0.5 * 1000.0 / self.mic.rate() as f32,
             // A sample waits half a frame on average for the frame to fill.
             frame: nodetunnel_voice::FRAME_MS as f32 * 0.5,
             codec: self.encoder.algorithmic_delay_ms() + self.decoder.algorithmic_delay_ms(),
-            playback: (self.queue.len() + self.generator_queued()) as f32 * 1000.0 / rate,
+            playback: (self.queue.len() + self.sink.queued()) as f32 * 1000.0 / rate,
             output: AudioServer::singleton().get_output_latency() as f32 * 1000.0,
         }
     }
-}
-
-impl NodeTunnelVoiceLoopback {
-    /// Opens the microphone (or the tone) and returns it with its sample rate.
-    fn open_source(&mut self, server: &mut Gd<AudioServer>, mix_rate: u32) -> Result<(Source, u32), Error> {
-        if self.test_tone {
-            return Ok((Source::Tone { phase: 0.0, carry: 0.0 }, mix_rate));
-        }
-        if !ProjectSettings::singleton().get_setting("audio/driver/enable_input").booleanize() {
-            godot_warn!(
-                "[NodeTunnel] Microphone input is off. Turn on audio/driver/enable_input in the \
-                 project settings, or set test_tone to hear a tone instead."
-            );
-        }
-
-        if server.has_method("get_input_frames") {
-            let err = server.call("set_input_device_active", &[true.to_variant()]).to::<Error>();
-            if err != Error::OK {
-                godot_error!("[NodeTunnel] Could not open the microphone: {:?}", err);
-                return Err(err);
-            }
-            let rate = server.call("get_input_mix_rate", &[]).to::<f64>().round() as u32;
-            // Drop what was recorded before now.
-            let stale = server.call("get_input_frames_available", &[]).to::<i32>();
-            if stale > 0 {
-                server.call("get_input_frames", &[stale.to_variant()]);
-            }
-            return Ok((Source::Direct, if rate > 0 { rate } else { mix_rate }));
-        }
-
-        if server.get_speaker_mode() != SpeakerMode::STEREO {
-            godot_warn!(
-                "[NodeTunnel] Output isn't stereo, so on this Godot version the captured \
-                 microphone repeats and sounds choppy. Use Godot 4.6 or later, or stereo output."
-            );
-        }
-        let mut capture = ensure_input_bus(server, &self.input_bus);
-        let mut player = AudioStreamPlayer::new_alloc();
-        player.set_name("Microphone");
-        player.set_stream(&AudioStreamMicrophone::new_gd());
-        player.set_bus(&self.input_bus);
-        self.base_mut().add_child(&player);
-        player.play();
-        capture.clear_buffer();
-        Ok((Source::Capture { capture, player }, mix_rate))
-    }
-}
-
-fn close_source(source: Source) {
-    match source {
-        Source::Direct => {
-            AudioServer::singleton().call("set_input_device_active", &[false.to_variant()]);
-        }
-        Source::Capture { mut player, .. } => player.queue_free(),
-        Source::Tone { .. } => {}
-    }
-}
-
-/// Returns the capture effect on `name`, creating the bus, its muted sink and
-/// the effect as needed.
-fn ensure_input_bus(server: &mut Gd<AudioServer>, name: &StringName) -> Gd<AudioEffectCapture> {
-    let mut index = server.get_bus_index(name);
-    if index < 0 {
-        let sink = StringName::from(&format!("{name}Sink"));
-        let count = server.get_bus_count();
-        server.add_bus();
-        server.set_bus_name(count, &sink.to_string());
-        server.set_bus_mute(count, true);
-        server.add_bus();
-        server.set_bus_name(count + 1, &name.to_string());
-        server.set_bus_send(count + 1, &sink);
-        index = count + 1;
-    }
-    for i in 0..server.get_bus_effect_count(index) {
-        if let Some(effect) = server.get_bus_effect(index, i)
-            && let Ok(capture) = effect.try_cast::<AudioEffectCapture>()
-        {
-            return capture;
-        }
-    }
-    let mut capture = AudioEffectCapture::new_gd();
-    capture.set_buffer_length(0.2);
-    server.add_bus_effect(index, &capture);
-    capture
-}
-
-fn rms(x: &[f32]) -> f32 {
-    if x.is_empty() {
-        return 0.0;
-    }
-    (x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32).sqrt()
-}
-
-fn smooth(old: f32, new: f32, k: f32) -> f32 {
-    old + (new - old) * k
 }

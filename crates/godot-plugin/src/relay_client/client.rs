@@ -118,6 +118,8 @@ impl RelayClient {
                 Packet::GameData { from_peer, data } => {
                     events.push(RelayEvent::GameDataReceived { data, from_peer, channel });
                 }
+                Packet::VoiceForward { speaker, seq, opus, .. } =>
+                    events.push(RelayEvent::VoiceReceived { speaker, seq, opus }),
                 Packet::ForceDisconnect =>
                     events.push(RelayEvent::ForceDisconnect),
                 Packet::Error { error_code, error_message } =>
@@ -215,6 +217,11 @@ impl RelayClient {
         )?;
 
         Ok(())
+    }
+
+    /// One Opus frame, unreliable: a late voice frame is useless.
+    pub fn send_voice(&mut self, seq: u16, opus: Vec<u8>) -> Result<(), RelayClientError> {
+        self.send_packet(Packet::VoiceFrame { seq, flags: 0, opus }, Channel::Unreliable)
     }
 
     pub fn kick_peer(&mut self, peer_id: i32) -> Result<(), RelayClientError> {
