@@ -21,6 +21,7 @@ crates/
   protocol/                nodetunnel-protocol: packets + serialization, shared by server and plugin
   relay-server/            relay-server binary, Dockerfile, docker-compose, .env.example
   godot-plugin/            nodetunnel cdylib: NodeTunnelPeer GDExtension
+  voice/                   nodetunnel-voice: Opus encode/decode and resampling (no Godot types)
 addons/nodetunnel/         the Godot addon shipped to games (.gdextension, plugin.cfg, bin/)
 examples/dev/              Godot project for developing the addon (headless tests)
 examples/starter/          starter game: menu, rooms, players, chat; copy it to begin a game
@@ -37,8 +38,11 @@ in the code until the rename to Godot Relay / gdrelay.
 ## Development
 
 ```bash
-cargo test -p relay-server -p nodetunnel-protocol
+cargo test -p relay-server -p nodetunnel-protocol -p nodetunnel-voice
 ```
+
+The voice crate builds libopus from source, so it needs `cmake` and a C
+compiler.
 
 Build the plugin and copy it into `addons/` and `examples/dev/`:
 
@@ -73,6 +77,17 @@ godot --headless --path examples/dev --script res://smoke_test/smoke_test.gd -- 
 Both exit 0 on success. The test covers auth, hosting, the room list, joining,
 an RPC round trip and a kick. From Windows against a relay running in WSL2,
 use the WSL IP (`hostname -I`) instead of `127.0.0.1`.
+
+Voice loopback (no relay needed): a test tone goes through Opus and back at
+the project's mix rate. Exits 0 on success.
+
+```bash
+godot --headless --path examples/dev --script res://voice/loopback_test.gd
+```
+
+To hear it, run `examples/dev` (its main scene is the loopback demo) with
+headphones on. It shows the microphone level, bitrate and estimated latency,
+and has a few effects to try on the decoded voice.
 
 Plugin API: [docs/godot-plugin.md](docs/godot-plugin.md).
 Planned player auth, tickets, limits and bans: [docs/design/player-auth.md](docs/design/player-auth.md).

@@ -11,8 +11,13 @@ config_version=5
 [application]
 
 config/name="NodeTunnel Dev"
+run/main_scene="res://voice/loopback_demo.tscn"
 config/features=PackedStringArray("4.5")
 
 [editor_plugins]
 
 enabled=PackedStringArray("res://addons/nodetunnel/plugin.cfg")
+
+[audio]
+
+driver/enable_input=true
