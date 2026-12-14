@@ -10,6 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 nodetunnel-protocol.workspace = true
+nodetunnel-voice.workspace = true
 paperudp.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

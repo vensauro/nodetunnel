@@ -171,6 +171,27 @@ The `session_key` encrypts everything between the player and the relay, includin
 
 Tickets work once and expire after about a minute, so ask the lobby for a new one each time you connect. A lobby is never required: `connect_to_relay` keeps working with relays in `open` or `app_id` mode, for LAN and self-hosted play. Consider offering players "Official servers / Custom relay / LAN".
 
+### Voice Loopback (preview)
+
+Voice chat is in progress. The first piece is `NodeTunnelVoiceLoopback`: it
+records the microphone, encodes it with Opus, decodes it and plays it back,
+with no network. Use it to hear how voice will sound and to try effects.
+
+Turn on **Audio > Driver > Enable Input** in the project settings, then:
+
+```gdscript
+var loopback := NodeTunnelVoiceLoopback.new()
+loopback.output_bus = &"VoiceOut"   # effects on this bus change the decoded voice
+add_child(loopback)
+print(loopback.get_stats())         # bitrate, CPU, latency estimate
+```
+
+On Godot 4.6 and later the microphone is read straight from the audio server.
+Older versions route it through a `VoiceIn` bus with a capture effect, which
+only works with stereo output: Godot runs bus effects once per speaker pair,
+so on 5.1 or 7.1 output the captured voice repeats and sounds robotic. Set
+`test_tone = true` to encode a 440 Hz tone instead.
+
 ### Hosting Your Own Nodetunnel Relay Server
 
 Hosting can be done on any platform by running the Rust project or using the Docker image. See [crates/relay-server](../crates/relay-server/README.md), and [crates/lobby](../crates/lobby/README.md) for the lobby.

@@ -1,0 +1,11 @@
+[package]
+name = "nodetunnel-voice"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Voice pipeline for NodeTunnel: Opus encode/decode and resampling to and from the game's mix rate."
+
+[dependencies]
+opusic-c = "1.6"
+rubato = "5.1"
+thiserror.workspace = true
