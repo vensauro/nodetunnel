@@ -7,11 +7,16 @@
 //!
 //! ```text
 //! HELLO    0x10 | random (16) | ticket length (2) | ticket | counter (2) | ciphertext + tag (16)
+//! DIRECT   0x13 | random (16) | length (2) | sealed key | counter (2) | ciphertext + tag (16)
 //! SEALED   0x14 + t | counter (2) | packet without its first byte, encrypted | tag (16)
 //! WHOLE    0x11 | counter (2) | ciphertext + tag (16)
 //! REFUSED  0x12 | random (16) | reason (1)
 //! ```
-//! The client sends HELLO until the relay answers, then SEALED. The relay
+//! DIRECT is HELLO for relays without a lobby: instead of a ticket, the
+//! client picks the session key itself and seals it to the relay's long-term
+//! public key (see [`DirectKey`]), which the player got with the relay's
+//! address. The client sends HELLO or DIRECT until the relay answers, then
+//! SEALED. The relay
 //! sends only SEALED. What is encrypted is a paperudp packet, and everything
 //! before the counter is authenticated too. Unencrypted paperudp packets start
 //! with 0 to 3.
@@ -31,11 +36,15 @@
 //! the traffic could fake one, and clients ignore it once the relay answered.
 
 use orion::hazardous::aead::chacha20poly1305 as aead;
+use orion::hazardous::hpke::{ModeBase, DHKEM_X25519_SHA256_CHACHA20};
 use orion::hazardous::kdf::hkdf;
+use orion::hazardous::kem::x25519_hkdf_sha256::{KeyPair, PublicKey};
+use orion::KP;
 
 pub const HELLO: u8 = 0x10;
 pub const WHOLE: u8 = 0x11;
 pub const REFUSED: u8 = 0x12;
+pub const DIRECT: u8 = 0x13;
 /// Plus the paperudp type, 0 to 3.
 pub const SEALED: u8 = 0x14;
 const PAPERUDP_TYPES: u8 = 4;
@@ -50,6 +59,11 @@ pub const REFUSED_INVALID: u8 = 1;
 pub const REFUSED_USED: u8 = 2;
 pub const REFUSED_NO_TICKETS: u8 = 3;
 pub const REFUSED_FULL: u8 = 4;
+/// DIRECT, but the relay has no long-term key: it can't encrypt without a lobby.
+pub const REFUSED_NO_KEY: u8 = 5;
+/// DIRECT sealed to another key, or with a clock too far off, or a copy of
+/// one already used.
+pub const REFUSED_DIRECT_INVALID: u8 = 6;
 
 pub const KEY_LEN: usize = 32;
 pub const RANDOM_LEN: usize = 16;
@@ -62,11 +76,14 @@ pub const SEALED_OVERHEAD: usize = COUNTER_LEN + TAG_LEN;
 pub type SessionKey = [u8; KEY_LEN];
 pub type Random = [u8; RANDOM_LEN];
 
-/// The readable part of a HELLO. Nothing in it is verified yet.
+/// The readable part of a HELLO or DIRECT. Nothing in it is verified yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hello<'a> {
     pub random: Random,
+    /// A ticket, or for DIRECT the sealed session key.
     pub ticket: &'a [u8],
+    /// DIRECT rather than HELLO.
+    pub direct: bool,
     header_len: usize,
 }
 
@@ -74,13 +91,15 @@ impl<'a> Hello<'a> {
     const FIXED_LEN: usize = 1 + RANDOM_LEN + 2;
 
     pub fn parse(datagram: &'a [u8]) -> Option<Self> {
-        if datagram.first() != Some(&HELLO) {
-            return None;
-        }
+        let direct = match datagram.first() {
+            Some(&HELLO) => false,
+            Some(&DIRECT) => true,
+            _ => return None,
+        };
         let random = datagram.get(1..1 + RANDOM_LEN)?.try_into().ok()?;
         let len = datagram.get(1 + RANDOM_LEN..Self::FIXED_LEN)?;
         let header_len = Self::FIXED_LEN + usize::from(u16::from_be_bytes(len.try_into().ok()?));
-        Some(Self { random, ticket: datagram.get(Self::FIXED_LEN..header_len)?, header_len })
+        Some(Self { random, ticket: datagram.get(Self::FIXED_LEN..header_len)?, direct, header_len })
     }
 }
 
@@ -164,7 +183,16 @@ impl SecureSession {
 
     /// `ticket` must fit the 16-bit length; tickets have at most 1024 bytes.
     pub fn seal_hello(&mut self, ticket: &[u8], packet: &[u8]) -> Vec<u8> {
-        let mut header = vec![HELLO];
+        self.seal_first(HELLO, ticket, packet)
+    }
+
+    /// DIRECT with a key from [`DirectPublicKey::seal`] for this session.
+    pub fn seal_direct(&mut self, sealed_key: &[u8], packet: &[u8]) -> Vec<u8> {
+        self.seal_first(DIRECT, sealed_key, packet)
+    }
+
+    fn seal_first(&mut self, kind: u8, ticket: &[u8], packet: &[u8]) -> Vec<u8> {
+        let mut header = vec![kind];
         header.extend(self.random);
         header.extend(u16::try_from(ticket.len()).expect("tickets are short").to_be_bytes());
         header.extend(ticket);
@@ -194,7 +222,7 @@ impl SecureSession {
         match *datagram.first()? {
             WHOLE => self.open_after(1, datagram, None),
             kind if is_sealed(kind) => self.open_after(1, datagram, Some(kind - SEALED)),
-            HELLO => {
+            HELLO | DIRECT => {
                 let hello = Hello::parse(datagram)?;
                 (hello.random == self.random).then_some(())?;
                 self.open_after(hello.header_len, datagram, None)
@@ -226,6 +254,112 @@ impl SecureSession {
         }
         Some(packet)
     }
+}
+
+/// A relay's long-term key for DIRECT connections, kept in a file so
+/// players can be given the public half with the address. Separate from the
+/// key a relay makes for lobby tickets, which changes on every start.
+pub struct DirectKey(KeyPair);
+
+/// The public half, as players get it: 43 characters of base64url.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectPublicKey([u8; 32]);
+
+type Hpke = ModeBase<DHKEM_X25519_SHA256_CHACHA20>;
+const DIRECT_INFO: &[u8] = b"nodetunnel-direct-key-v1";
+/// Session key and the client's clock, in Unix seconds.
+const DIRECT_PLAIN_LEN: usize = KEY_LEN + 8;
+/// What DIRECT carries in place of a ticket.
+pub const DIRECT_SEALED_LEN: usize = 32 + DIRECT_PLAIN_LEN + TAG_LEN;
+
+impl DirectKey {
+    /// From 32 random bytes kept by the relay.
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        Self(KeyPair::derive(seed).expect("32 bytes are enough to derive a key"))
+    }
+
+    pub fn public_key(&self) -> DirectPublicKey {
+        DirectPublicKey(self.0.public().as_ref().try_into().expect("X25519 public keys are 32 bytes"))
+    }
+
+    /// The session key and client clock (Unix seconds) sealed into a DIRECT
+    /// with `random`. `None` if it wasn't sealed to this key for that hello.
+    pub fn open(&self, sealed: &[u8], random: &Random) -> Option<(SessionKey, i64)> {
+        if sealed.len() != DIRECT_SEALED_LEN {
+            return None;
+        }
+        let (encapsulated, ciphertext) = sealed.split_at(32);
+        let encapsulated = PublicKey::try_from(encapsulated).ok()?;
+        let mut plain = [0; DIRECT_PLAIN_LEN];
+        Hpke::base_open(&encapsulated, self.0.private(), DIRECT_INFO, ciphertext, random, &mut plain).ok()?;
+        let (key, time) = plain.split_at(KEY_LEN);
+        Some((key.try_into().ok()?, i64::from_be_bytes(time.try_into().ok()?)))
+    }
+}
+
+impl DirectPublicKey {
+    /// `None` unless it is a usable X25519 public key: some 32-byte values
+    /// (all zeros, for one) are points no key agreement can use.
+    pub fn parse(text: &str) -> Option<Self> {
+        let key = Self(base64url_decode(text.trim())?.try_into().ok()?);
+        key.seal(&[0; KEY_LEN], &[0; RANDOM_LEN], 0)?;
+        Some(key)
+    }
+
+    pub fn to_text(&self) -> String {
+        base64url_encode(&self.0)
+    }
+
+    /// Seals `key` and the client's clock for the DIRECT with `random`.
+    /// `None` only for keys [`Self::parse`] refuses.
+    pub fn seal(&self, key: &SessionKey, random: &Random, unix_time: i64) -> Option<Vec<u8>> {
+        let public = PublicKey::try_from(self.0.as_slice()).ok()?;
+        let mut plain = [0; DIRECT_PLAIN_LEN];
+        plain[..KEY_LEN].copy_from_slice(key);
+        plain[KEY_LEN..].copy_from_slice(&unix_time.to_be_bytes());
+        let mut sealed = [0; DIRECT_PLAIN_LEN + TAG_LEN];
+        let encapsulated = Hpke::base_seal(&public, DIRECT_INFO, &plain, random, &mut sealed).ok()?;
+        let mut out = encapsulated.as_ref().to_vec();
+        out.extend(sealed);
+        Some(out)
+    }
+}
+
+/// A fresh random session key, for DIRECT.
+pub fn random_key() -> SessionKey {
+    let mut key = SessionKey::default();
+    orion::util::secure_rand_bytes(&mut key).expect("the system has a random source");
+    key
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Base64url without padding. Kept here so clients need no base64 crate.
+pub fn base64url_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, &b)| n | (b as u32) << (16 - 8 * i));
+        for i in 0..=chunk.len() {
+            out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+pub fn base64url_decode(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut bits, mut n) = (0u32, 0u32);
+    for c in text.bytes() {
+        let v = B64.iter().position(|&b| b == c)? as u32;
+        bits = bits << 6 | v;
+        n += 6;
+        if n >= 8 {
+            n -= 8;
+            out.push((bits >> n) as u8);
+        }
+    }
+    // Leftover bits must be zero padding, at most 4 of them.
+    (n < 6 && bits & ((1 << n) - 1) == 0).then_some(out)
 }
 
 const WORDS: usize = 16;
@@ -296,6 +430,62 @@ mod tests {
         let (relay, packet) = SecureSession::accept(&KEY, &parsed, &hello).unwrap();
         assert_eq!(packet, b"first");
         (client, relay)
+    }
+
+    #[test]
+    fn direct_hello_connects_with_the_relays_public_key_only() {
+        let relay_key = DirectKey::from_seed(&[3; 32]);
+        let public = DirectPublicKey::parse(&relay_key.public_key().to_text()).unwrap();
+
+        let key = random_key();
+        let mut client = SecureSession::client(&key);
+        let sealed = public.seal(&key, client.random(), 1_800_000_000).unwrap();
+        assert_eq!(sealed.len(), DIRECT_SEALED_LEN);
+        let hello = client.seal_direct(&sealed, b"first");
+        assert_eq!(hello[0], DIRECT);
+
+        let parsed = Hello::parse(&hello).unwrap();
+        assert!(parsed.direct);
+        let (opened, time) = relay_key.open(parsed.ticket, &parsed.random).unwrap();
+        assert_eq!((opened, time), (key, 1_800_000_000));
+        let (mut relay, packet) = SecureSession::accept(&opened, &parsed, &hello).unwrap();
+        assert_eq!(packet, b"first");
+        // A repeat of the DIRECT, before the client heard back, still opens.
+        assert_eq!(relay.open(&client.seal_direct(&sealed, b"again")).unwrap(), b"again");
+        let down = relay.seal(b"\x02hi");
+        assert_eq!(client.open(&down).unwrap(), b"\x02hi");
+    }
+
+    #[test]
+    fn direct_hello_fails_for_another_relay_or_another_hello() {
+        let relay_key = DirectKey::from_seed(&[3; 32]);
+        let other = DirectKey::from_seed(&[4; 32]);
+        let key = random_key();
+        let client = SecureSession::client(&key);
+        let sealed = relay_key.public_key().seal(&key, client.random(), 0).unwrap();
+        assert!(other.open(&sealed, client.random()).is_none());
+        // Moved to another hello's random value.
+        assert!(relay_key.open(&sealed, &[9; RANDOM_LEN]).is_none());
+        assert!(relay_key.open(&sealed[1..], client.random()).is_none());
+        // The same seed is the same key, so the public half can be handed out.
+        assert_eq!(DirectKey::from_seed(&[3; 32]).public_key(), relay_key.public_key());
+    }
+
+    #[test]
+    fn base64url_round_trips_and_rejects_junk() {
+        for len in 0..40 {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            let text = base64url_encode(&bytes);
+            assert!(!text.contains('='));
+            assert_eq!(base64url_decode(&text).unwrap(), bytes, "{len} bytes");
+        }
+        assert_eq!(base64url_encode(b"hello"), "aGVsbG8");
+        assert!(base64url_decode("aGVsbG8=").is_none());
+        assert!(base64url_decode("a+b/").is_none());
+        assert!(base64url_decode("aGVsbG9").is_none(), "non-zero padding bits");
+        assert_eq!(DirectPublicKey::parse("too short"), None);
+        // 32 bytes, but zero is not a key anyone can agree on.
+        assert_eq!(DirectPublicKey::parse(&base64url_encode(&[0; 32])), None);
     }
 
     #[test]

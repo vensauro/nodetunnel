@@ -9,12 +9,17 @@ extends Control
 @onready var room_list: ItemList = %RoomList
 @onready var status: Label = %Status
 @onready var buttons: Array[Button] = [%HostPublic, %HostPrivate, %Join, %Refresh]
+var relay_key_edit := LineEdit.new()
 
 
 func _ready() -> void:
 	name_edit.text = Net.player_name
 	lobby_edit.text = Net.lobby_url
 	relay_edit.text = Net.relay_address
+	# Under the relay address: only used without a lobby.
+	relay_key_edit.placeholder_text = "Relay key (optional, encrypts without a lobby)"
+	relay_key_edit.text = Net.relay_key
+	relay_edit.add_sibling(relay_key_edit)
 	status.text = Net.last_reason
 
 	%HostPublic.pressed.connect(_host.bind(true))
@@ -43,6 +48,7 @@ func _apply() -> void:
 		name_edit.text = Net.player_name
 	Net.lobby_url = lobby_edit.text.strip_edges()
 	Net.relay_address = relay_edit.text.strip_edges()
+	Net.relay_key = relay_key_edit.text.strip_edges()
 	_set_busy(true)
 
 
@@ -70,6 +76,7 @@ func _refresh() -> void:
 		Net.player_name = typed
 	Net.lobby_url = lobby_edit.text.strip_edges()
 	Net.relay_address = relay_edit.text.strip_edges()
+	Net.relay_key = relay_key_edit.text.strip_edges()
 	Net.list_rooms()
 
 
@@ -98,7 +105,7 @@ func _on_rooms_listed(rooms: Array) -> void:
 		room_list.add_item("No public rooms. Host one!", null, false)
 
 
-## godot -- --name=Ana --host | --join=CODE [--lobby=URL] [--relay=HOST:PORT]
+## godot -- --name=Ana --host | --join=CODE [--lobby=URL] [--relay=HOST:PORT] [--relay-key=KEY]
 ## Handy for starting two copies of the game at once. --lobby= with nothing
 ## after it connects straight to the relay.
 func _apply_command_line() -> void:
@@ -111,7 +118,9 @@ func _apply_command_line() -> void:
 	if args.has("lobby"):
 		lobby_edit.text = args.lobby
 	if args.has("relay"):
+		# Another relay: its key, or none, not the one saved for the last.
 		relay_edit.text = args.relay
+		relay_key_edit.text = args.get("relay-key", "")
 	if args.has("host"):
 		_host(true)
 	elif args.has("join"):

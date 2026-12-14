@@ -4,7 +4,8 @@ extends SceneTree
 ## Run both, sharing a directory:
 ##   godot --headless --path examples/dev --script res://voice/relay_voice_test.gd -- host <relay host:port> <dir>
 ##   godot --headless --path examples/dev --script res://voice/relay_voice_test.gd -- client <relay host:port> <dir>
-## The relay must allow app ID "voice_test". Exit code 0 = pass.
+## The relay must allow app ID "voice_test". Exit code 0 = pass. A fourth
+## argument, the relay's public key, connects encrypted.
 
 const APP_ID := "voice_test"
 const TALK_SEC := 5.0
@@ -13,6 +14,7 @@ const TIMEOUT_SEC := 40.0
 var role: String
 var relay: String
 var dir: String
+var relay_key := ""
 var peer: NodeTunnelPeer
 var speaker: NodeTunnelVoiceSpeaker
 ## Set once this side has measured; the other side leaving is expected then.
@@ -27,6 +29,8 @@ func _initialize() -> void:
 	role = args[0]
 	relay = args[1]
 	dir = args[2]
+	# Optional: the relay's public key, to connect encrypted.
+	relay_key = args[3] if args.size() > 3 else ""
 	create_timer(TIMEOUT_SEC).timeout.connect(func(): _fail("timed out"))
 	_run.call_deferred()
 
@@ -43,7 +47,7 @@ func _run() -> void:
 	peer.error.connect(func(msg): if not finishing: _fail("relay error: %s" % msg))
 	peer.voice_test_tone = true
 	peer.voice_enabled = true
-	if peer.connect_to_relay(relay, APP_ID) != OK:
+	if peer.connect_to_relay(relay, APP_ID, relay_key) != OK:
 		_fail("connect failed")
 		return
 	root.multiplayer.multiplayer_peer = peer

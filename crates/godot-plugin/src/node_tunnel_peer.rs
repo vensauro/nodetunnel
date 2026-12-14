@@ -10,13 +10,13 @@ use godot::classes::multiplayer_peer::{ConnectionStatus, TransferMode};
 use godot::global::{godot_error, godot_warn, Error};
 use godot::meta::ToGodot;
 use godot::obj::{Base, WithUserSignals};
-use nodetunnel_protocol::secure::SessionKey;
+use nodetunnel_protocol::secure::{DirectPublicKey, SessionKey};
 use nodetunnel_protocol::serialize::{MAX_STRING_LEN, MAX_TICKET_LEN};
 use crate::peer_voice::{PeerVoice, VoiceSettings};
 use nodetunnel_voice::{GateConfig, TransmitMode};
 use crate::relay_client::client::RelayClient;
 use crate::relay_client::events::RelayEvent;
-use crate::transport::client::ClientTransport;
+use crate::transport::client::{ClientTransport, Encryption};
 use crate::transport::common::Channel;
 
 struct GamePacket {
@@ -39,7 +39,7 @@ struct GamePacket {
 /// ```
 /// What the client proves to the relay when it connects.
 enum Credential {
-    AppId(String),
+    AppId { app_id: String, relay_key: Option<DirectPublicKey> },
     Ticket { ticket: Vec<u8>, session_key: Option<SessionKey> },
 }
 
@@ -150,13 +150,28 @@ impl NodeTunnelPeer {
     /// Attempts to connect the client to relay using the [param relay_address]
     /// ([code]"host:port"[/code]) and [param app_id] provided.
     /// Call this first. See [signal NodeTunnelPeer.authenticated].
+    ///
+    /// Pass the relay's public [param relay_key] (logged by a relay that has
+    /// [code]ENCRYPTION_KEY_FILE[/code]) to encrypt the connection, so nobody on
+    /// the network can read or change the game's traffic or voice. Get it from
+    /// whoever runs the relay, with its address. Empty: not encrypted.
     #[func]
-    fn connect_to_relay(&mut self, relay_address: String, app_id: String) -> Error {
+    fn connect_to_relay(&mut self, relay_address: String, app_id: String, #[opt(default="")] relay_key: GString) -> Error {
         if !Self::fits("app_id", &app_id) {
             return Error::from(Error::ERR_INVALID_PARAMETER);
         }
+        let relay_key = match relay_key.to_string().trim() {
+            "" => None,
+            text => match DirectPublicKey::parse(text) {
+                Some(key) => Some(key),
+                None => {
+                    godot_error!("[NodeTunnel] relay_key is not valid; pass it exactly as the relay logged it");
+                    return Error::from(Error::ERR_INVALID_PARAMETER);
+                }
+            },
+        };
 
-        self.connect(&relay_address, Credential::AppId(app_id))
+        self.connect(&relay_address, Credential::AppId { app_id, relay_key })
     }
 
     /// Connects to a relay that requires tickets, using a [param ticket] from
@@ -217,7 +232,11 @@ impl NodeTunnelPeer {
         };
 
         let encryption = match &self.credential {
-            Credential::Ticket { ticket, session_key: Some(key) } => Some((ticket.clone(), *key)),
+            Credential::Ticket { ticket, session_key: Some(key) } => Some(Encryption::ticket(ticket.clone(), key)),
+            Credential::AppId { relay_key: Some(key), .. } => match Encryption::direct(key) {
+                Some(e) => Some(e),
+                None => return Error::from(Error::ERR_INVALID_PARAMETER),
+            },
             _ => None,
         };
         let transport = match ClientTransport::new(socket_addr, encryption) {
@@ -369,7 +388,7 @@ impl NodeTunnelPeer {
         match event {
             RelayEvent::ConnectedToServer => {
                 let sent = match &self.credential {
-                    Credential::AppId(app_id) => self.relay_client.req_auth(app_id.clone()),
+                    Credential::AppId { app_id, .. } => self.relay_client.req_auth(app_id.clone()),
                     Credential::Ticket { session_key: Some(_), .. } => self.relay_client.req_auth_ticket(vec![]),
                     Credential::Ticket { ticket, .. } => self.relay_client.req_auth_ticket(ticket.clone()),
                 };
@@ -472,7 +491,7 @@ impl NodeTunnelPeer {
 impl IMultiplayerPeerExtension for NodeTunnelPeer {
     fn init(base: Base<Self::Base>) -> Self {
         Self {
-            credential: Credential::AppId(String::new()),
+            credential: Credential::AppId { app_id: String::new(), relay_key: None },
             room_id: "".to_godot(),
             join_validation: Callable::invalid(),
             unique_id: 0,

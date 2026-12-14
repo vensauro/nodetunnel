@@ -65,6 +65,12 @@ func _ready() -> void:
 ```
 *Note: which app IDs a relay accepts is up to whoever runs it: any in `open` mode, a list in `app_id` mode, and none in `ticket` mode, which needs a lobby (below). See [crates/relay-server](../crates/relay-server/README.md).*
 
+To encrypt without a lobby, pass the relay's public key as a third argument. A relay started with `ENCRYPTION_KEY_FILE` logs it ("relay key …"); whoever runs the relay hands it out with the address, like a server password that isn't secret:
+```python
+peer.connect_to_relay("relay.example.com:8080", "my_app_id", "c8DQqwUYPbh_mvOGt3LcSbc41qtcFGm7AvsrHtUhI2M")
+```
+Then nobody on the network can read or change the game's traffic or voice, and nobody can pretend to be that relay. With a wrong key, or a computer clock more than 5 minutes off, the connection is refused with an `error`.
+
 
 ### Hosting a Room
 After authenticating with the relay server, you may then host a room. Doing so is easy:
@@ -167,7 +173,7 @@ if not await lobby.login_steam():
 ```
 With another Steam library, make a Web API ticket for `lobby.steam_identity()` and pass it to `lobby.login_steam_ticket(ticket)`.
 
-The `session_key` encrypts everything between the player and the relay, including voice and chat sent through it. The relay itself still reads the traffic, as it has to route it. `connect_to_relay` is not encrypted.
+The `session_key` encrypts everything between the player and the relay, including voice and chat sent through it. The relay itself still reads the traffic, as it has to route it. `connect_to_relay` is encrypted only with a relay key (above).
 
 Tickets work once and expire after about a minute, so ask the lobby for a new one each time you connect. A lobby is never required: `connect_to_relay` keeps working with relays in `open` or `app_id` mode, for LAN and self-hosted play. Consider offering players "Official servers / Custom relay / LAN".
 

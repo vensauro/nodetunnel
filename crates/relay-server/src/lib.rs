@@ -43,7 +43,8 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
     let mut transport = PaperInterface::new(addr, limits).await?;
     transport.require_encryption = config.require_encryption;
 
-    let mut server = RelayServer::new(transport, config);
+    let direct_key = config::direct_key::load_or_create(&config.encryption_key_file)?;
+    let mut server = RelayServer::new(transport, config).with_direct_key(direct_key);
     info!("relay server started on {}", addr);
     tokio::select! {
         res = server.run() => {

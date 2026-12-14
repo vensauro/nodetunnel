@@ -5,7 +5,8 @@ extends Node
 ##
 ## Without a lobby it connects straight to [member relay_address] with
 ## [constant APP_ID]. That needs a relay with AUTH_MODES containing "open" or
-## "app_id", and nothing is encrypted.
+## "app_id". It is encrypted when [member relay_key] is set: the public key
+## the relay logs when it has ENCRYPTION_KEY_FILE.
 
 ## Something to show the player while connecting, or what went wrong.
 signal status_changed(text: String)
@@ -36,6 +37,8 @@ enum VoiceMode { PUSH_TO_TALK, VOICE_ACTIVITY, OFF }
 ## Empty: no lobby, connect straight to [member relay_address].
 var lobby_url := "http://127.0.0.1:8090"
 var relay_address := "127.0.0.1:8080"
+## The relay's public key, to encrypt without a lobby. Empty: not encrypted.
+var relay_key := ""
 var player_name := ""
 ## Code of the current room, to share with friends.
 var room_code := ""
@@ -74,6 +77,7 @@ func _ready() -> void:
 	if settings.load(SETTINGS_PATH) == OK:
 		lobby_url = settings.get_value("net", "lobby_url", lobby_url)
 		relay_address = settings.get_value("net", "relay_address", relay_address)
+		relay_key = settings.get_value("net", "relay_key", relay_key)
 		player_name = settings.get_value("net", "player_name", player_name)
 		voice_mode = settings.get_value("voice", "mode", voice_mode)
 		voice_sensitivity = settings.get_value("voice", "sensitivity", voice_sensitivity)
@@ -98,6 +102,7 @@ func save_settings() -> void:
 	var settings := ConfigFile.new()
 	settings.set_value("net", "lobby_url", lobby_url)
 	settings.set_value("net", "relay_address", relay_address)
+	settings.set_value("net", "relay_key", relay_key)
 	settings.set_value("net", "player_name", player_name)
 	settings.set_value("voice", "mode", voice_mode)
 	settings.set_value("voice", "sensitivity", voice_sensitivity)
@@ -217,7 +222,7 @@ func list_rooms() -> void:
 
 	# Without a lobby, the relay has the list; it takes a short connection.
 	var lister := NodeTunnelPeer.new()
-	if lister.connect_to_relay(relay_address, APP_ID) != OK:
+	if lister.connect_to_relay(relay_address, APP_ID, relay_key) != OK:
 		status_changed.emit("Bad relay address")
 		return
 	lister.authenticated.connect(func(): lister.get_rooms())
@@ -282,7 +287,7 @@ func _start(code: String) -> void:
 	_apply_voice()
 	var err: Error
 	if ticket.is_empty():
-		err = peer.connect_to_relay(relay_address, APP_ID)
+		err = peer.connect_to_relay(relay_address, APP_ID, relay_key)
 	else:
 		err = peer.connect_with_ticket(ticket.relay_address, ticket.ticket, ticket.session_key)
 	if err != OK:

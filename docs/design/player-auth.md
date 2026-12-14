@@ -236,6 +236,25 @@ encrypted session about 224 bytes of memory.
   decrypt is ignored.
 - `REQUIRE_ENCRYPTION=true` makes a relay ignore everything unencrypted, so
   faked addresses can't fill its session table either.
+
+**Without a lobby (DIRECT, Dec 2026).** A relay with `ENCRYPTION_KEY_FILE`
+keeps a long-term X25519 key and logs its public half; players get it with
+the address and pass it to `connect_to_relay`. The client makes the session
+key itself and seals it to that key with HPKE, together with its clock, in a
+`DIRECT` datagram (0x13), laid out like `HELLO` with the sealed key in place
+of the ticket. The HPKE associated data is the hello's random value, so a
+sealed key can't be moved to another hello. The relay refuses a clock more
+than 5 minutes off and remembers each DIRECT's random value until then, so a
+copy can't start a second session with the same keys; that cache is separate
+from the tickets', so a flood of DIRECTs can't lock out lobby players. From
+there it is the same session as with a ticket. Differences: the key file is
+long-lived, so someone who later steals it can decrypt recorded traffic
+(tickets' relay keys change on every start), and anyone with the public key
+can make valid DIRECTs, so `REQUIRE_ENCRYPTION` with a key file doesn't stop
+session floods from faked addresses (500 new connections per second at
+most). A stateless cookie answer under load would, and is the next step if
+it matters. Refusal codes: 5 (relay has no key), 6 (wrong key, clock, or a
+copy).
 - The relay looks at 500 `HELLO`s per second at most, because each costs a
   signature check. A flood above that slows new connections down; existing
   ones are unaffected.

@@ -71,8 +71,9 @@ of `net/net.gd`. For a public server, run the lobby and relay from
 behind HTTPS, and change `APP_ID` in `net/net.gd`.
 
 Leave the lobby empty to connect straight to a relay. That needs a relay in
-`open` or `app_id` mode, and those connections are not encrypted. It is how LAN
-play and community relays work.
+`open` or `app_id` mode. It is how LAN play and community relays work. Those
+connections are encrypted when the relay has `ENCRYPTION_KEY_FILE` and players
+paste the key it logs ("relay key …") into the menu's relay key field.
 
 ## Testing without a screen
 
