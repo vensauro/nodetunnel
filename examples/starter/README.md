@@ -24,7 +24,8 @@ relay, so it works between players behind home routers.
 Arrows or WASD move, Space jumps, Enter chats. Voice is on by default and
 sends while you speak; the voice settings (in the menu and in the room panel)
 switch it to push to talk on V, set the sensitivity and microphone, and pick
-an effect for your voice. Use headphones. On macOS and Android the game asks
+an effect for your voice. Voices fade with distance, and players in the
+echo zone (the blue box) sound like they're in a cave. Use headphones. On macOS and Android the game asks
 for microphone permission.
 
 Godot on Windows with Docker inside WSL2: use the WSL address (`hostname -I`
@@ -39,6 +40,7 @@ in WSL) instead of `127.0.0.1` in the menu, and start the servers with
 | `game/main.tscn`, `main.gd` | The only scene. The level is always loaded, the menu sits on top, the HUD shows while in a room. The host spawns a player for each peer. |
 | `game/player.tscn`, `player.gd` | A player, named after its peer ID. That peer moves it; its `MultiplayerSynchronizer` sends the position and facing to the others. |
 | `menu/menu.tscn`, `menu.gd` | Name, host, join, room list, and the lobby and relay addresses. |
+| `game/echo_zone.gd` | An area that adds a cave effect to the voices of players inside it, decided on every machine from the synced positions. |
 | `menu/voice_settings.gd` | Voice mode, sensitivity with a level meter, microphone and effect. Shown in the menu and in the room panel. |
 | `tests/bot.gd` | Lets two copies play by themselves, for automated tests. Delete the folder if you don't want it. |
 

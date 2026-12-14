@@ -6,7 +6,8 @@ extends Node
 ##   godot --path examples/starter -- --bot=guest --name=Guest --code-file=/tmp/code
 ## Host: waits for the guest's player, its chat message, its movement and its
 ## voice, then kicks it. Guest: joins, sees both players, chats, walks, talks
-## with push to talk (a test tone) and the monster effect, expects the kick.
+## with push to talk (a test tone) and the monster effect, steps into the echo
+## zone, expects the kick.
 ## Exit code 0 = pass.
 
 const TIMEOUT_SEC := 60.0
@@ -61,8 +62,10 @@ func _host() -> void:
 		_fail("heard too little of the guest: %s" % stats)
 		return
 	var bus := AudioServer.get_bus_index(voice.bus)
-	if Net.voice_effects.get(guest_id) != &"monster" or bus <= 0 or AudioServer.get_bus_effect_count(bus) == 0:
-		_fail("the guest's monster effect is not on its voice: %s on bus %s" % [Net.voice_effects, voice.bus])
+	# Monster is 3 effects, the echo zone's cave 1 more.
+	if Net.voice_effects.get(guest_id) != &"monster" or bus <= 0 or AudioServer.get_bus_effect_count(bus) != 4:
+		_fail("the guest's voice should have monster and cave: %s, %d effects on bus %s" % [
+			Net.voice_effects, AudioServer.get_bus_effect_count(bus), voice.bus])
 		return
 	_log("heard the guest: %d frames, effect %s" % [stats.played, Net.voice_effects[guest_id]])
 
@@ -112,6 +115,9 @@ func _guest() -> void:
 	Input.action_release("talk")
 	await _until(func(): return not Net.talking.has(int(me)))
 	_log("talked: %s" % Net.peer.get_voice_stats().sent)
+	var body: CharacterBody3D = _players_root().get_node(me)
+	body.position = Vector3(-18, 1, -18)  # into the echo zone
+	await get_tree().create_timer(0.5).timeout
 	# Not saved for next time.
 	Net.voice_effect = &""
 	Net.voice_mode = old_mode

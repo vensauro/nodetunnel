@@ -4,13 +4,17 @@ extends CharacterBody3D
 ## others. Everyone else only shows it.
 ##
 ## Voice: the Voice node plays this player's voice from their head, so it
-## gets quieter with distance (unit_size and max_distance set how fast).
-## The name turns green while they talk.
+## gets quieter with distance (unit_size and max_distance set how fast) and
+## comes from their side. Ears puts the listener on our own head rather than
+## on the camera behind it. The name turns green while they talk. Their
+## voice effect is their own pick (Net.voice_effects) plus where they stand
+## (the echo zone).
 
 const SPEED := 6.0
 const JUMP_VELOCITY := 5.0
 
 var gravity: float = ProjectSettings.get_setting("physics/3d/default_gravity")
+var in_echo := false
 
 
 func _enter_tree() -> void:
@@ -20,6 +24,8 @@ func _enter_tree() -> void:
 
 func _ready() -> void:
 	$Camera3D.current = is_multiplayer_authority()
+	if is_multiplayer_authority():
+		$Ears.make_current()
 	var material := StandardMaterial3D.new()
 	material.albedo_color = Color.from_hsv(fmod(name.to_int() * 0.618, 1.0), 0.6, 0.95)
 	$Body.material_override = material
@@ -40,9 +46,21 @@ func _update_name() -> void:
 	$NameLabel.text = Net.players.get(name.to_int(), "")
 
 
+func set_in_echo(inside: bool) -> void:
+	in_echo = inside
+	_update_voice_effect()
+
+
 func _update_voice_effect() -> void:
-	var effect: StringName = Net.voice_effects.get(name.to_int(), &"")
-	NodeTunnelVoiceEffects.apply($Voice, [effect] if effect else [])
+	if not has_node("Voice") or $Voice.is_queued_for_deletion():
+		return
+	var effects := []
+	var picked: StringName = Net.voice_effects.get(name.to_int(), &"")
+	if picked:
+		effects.append(picked)
+	if in_echo:
+		effects.append(&"cave")
+	NodeTunnelVoiceEffects.apply($Voice, effects)
 
 
 func _on_talking_changed(id: int, talking: bool) -> void:

@@ -229,6 +229,15 @@ NodeTunnelVoiceEffects.apply($Head/Voice, [])                     # none
 Which player gets which effect is game state: send it with an RPC like any
 other, and apply it on every machine. NodeTunnel doesn't send it.
 
+**Proximity:** a `NodeTunnelVoiceSpeaker3D` on a player's head is an
+`AudioStreamPlayer3D`, so voices already get quieter with distance and come
+from the right side. Set `unit_size` (how fast it fades) and `max_distance`
+(silent beyond), and put an `AudioListener3D` on the local player's head,
+or Godot listens from the camera. Effects that depend on where a player
+stands (a cave, underwater) can be decided on every machine from the
+positions the game already syncs; nothing extra is sent. Everyone still
+receives every voice: the relay doesn't cull by distance.
+
 **Microphone:** Godot picks it: `AudioServer.get_input_device_list()` and
 `AudioServer.input_device`. To mute someone for yourself, lower or free
 their speaker; to deafen, mute the speakers' bus.
@@ -239,6 +248,12 @@ frames played, recovered and concealed. The examples' starter kit shows all
 of this in a game: push to talk on V, a settings panel, effects per player,
 and names that light up while talking.
 
+Voice runs on the game's main thread, in `poll()`. It's cheap (measured
+in release builds: 6.6 ms of encoding per second of speech, and 1.6 ms of
+decoding per second for each player heard; for 16 players under 1 ms per
+frame at 60 fps). While the game freezes, as when loading a level, voice
+pauses too.
+
 How it works: the microphone is encoded with Opus (20 ms frames, about
 24 kbit/s) and sent unreliably to the relay, which forwards it to everyone
 else in the room. It never decodes it. Silence isn't sent. Each receiver
@@ -247,7 +262,7 @@ next packet's error-correction data when it arrives, or concealed when it
 doesn't. Needs a relay that allows protocol `1.3.0_beta`.
 
 Set `peer.voice_test_tone = true` to send a 440 Hz tone instead of the
-microphone. Voice is sent from the game's main thread for now.
+microphone.
 
 ### Voice Loopback
 
