@@ -4,8 +4,9 @@ extends Node
 ## --code-file, the guest reads it from there and joins.
 ##   godot --path examples/starter -- --bot=host --name=Host --code-file=/tmp/code --host
 ##   godot --path examples/starter -- --bot=guest --name=Guest --code-file=/tmp/code
-## Host: waits for the guest's player, its chat message and its movement, then
-## kicks it. Guest: joins, sees both players, chats, walks, expects the kick.
+## Host: waits for the guest's player, its chat message, its movement and its
+## voice, then kicks it. Guest: joins, sees both players, chats, walks, talks
+## with push to talk (a test tone) and the monster effect, expects the kick.
 ## Exit code 0 = pass.
 
 const TIMEOUT_SEC := 60.0
@@ -13,6 +14,7 @@ const TIMEOUT_SEC := 60.0
 var role := ""
 var code_file := ""
 var chat: Array[String] = []
+var heard_talking := {}
 
 
 func _ready() -> void:
@@ -21,6 +23,7 @@ func _ready() -> void:
 			code_file = arg.trim_prefix("--code-file=")
 	Net.chat_received.connect(func(from, text): chat.append("%s: %s" % [from, text]))
 	Net.status_changed.connect(func(text): _log("status: %s" % text))
+	Net.talking_changed.connect(func(id, on): if on: heard_talking[id] = true)
 	get_tree().create_timer(TIMEOUT_SEC).timeout.connect(func(): _fail("timed out"))
 	if role == "host":
 		_host.call_deferred()
@@ -48,6 +51,20 @@ func _host() -> void:
 		_fail("the guest's movement did not arrive: %s" % guest.position)
 		return
 	_log("guest walked from %s to %s" % [start, guest.position])
+
+	if not heard_talking.has(guest_id):
+		_fail("never saw the guest talking")
+		return
+	var voice: Node = guest.get_node("Voice")
+	var stats: Dictionary = voice.get_stats()
+	if stats.get("played", 0) + stats.get("fec", 0) < 40:
+		_fail("heard too little of the guest: %s" % stats)
+		return
+	var bus := AudioServer.get_bus_index(voice.bus)
+	if Net.voice_effects.get(guest_id) != &"monster" or bus <= 0 or AudioServer.get_bus_effect_count(bus) == 0:
+		_fail("the guest's monster effect is not on its voice: %s on bus %s" % [Net.voice_effects, voice.bus])
+		return
+	_log("heard the guest: %d frames, effect %s" % [stats.played, Net.voice_effects[guest_id]])
 
 	Net.say("hi guest")
 	await _until(func(): return chat.has("Host: hi guest"))
@@ -82,6 +99,23 @@ func _guest() -> void:
 	await get_tree().create_timer(1.5).timeout
 	Input.action_release("move_right")
 	_log("walked to %s" % _players_root().get_node(me).position)
+
+	# Talk for 2 s with push to talk: a test tone instead of a microphone.
+	var old_mode := Net.voice_mode
+	Net.set_voice_effect(&"monster")
+	Net.peer.voice_test_tone = true
+	Net.peer.voice_enabled = true
+	Net.voice_mode = Net.VoiceMode.PUSH_TO_TALK
+	Net._apply_voice()
+	Input.action_press("talk")
+	await get_tree().create_timer(2.0).timeout
+	Input.action_release("talk")
+	await _until(func(): return not Net.talking.has(int(me)))
+	_log("talked: %s" % Net.peer.get_voice_stats().sent)
+	# Not saved for next time.
+	Net.voice_effect = &""
+	Net.voice_mode = old_mode
+	Net.save_settings()
 	# Positions are sent every frame; give the last ones time to arrive.
 	await get_tree().create_timer(0.5).timeout
 	Net.say("done walking")

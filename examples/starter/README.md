@@ -2,7 +2,7 @@
 
 A small 3D game to copy when starting a multiplayer game: a menu with room
 codes and a room list, players that walk and jump, names over their heads,
-text chat, and kick and ban for the host. Everything goes through a NodeTunnel
+text chat, voice chat, and kick and ban for the host. Everything goes through a NodeTunnel
 relay, so it works between players behind home routers.
 
 ## Run it
@@ -21,7 +21,11 @@ relay, so it works between players behind home routers.
 5. Press Play. Host a room in one window, then join it from the other with the
    code or by double-clicking it in the room list.
 
-Arrows or WASD move, Space jumps, Enter chats.
+Arrows or WASD move, Space jumps, Enter chats. Voice is on by default and
+sends while you speak; the voice settings (in the menu and in the room panel)
+switch it to push to talk on V, set the sensitivity and microphone, and pick
+an effect for your voice. Use headphones. On macOS and Android the game asks
+for microphone permission.
 
 Godot on Windows with Docker inside WSL2: use the WSL address (`hostname -I`
 in WSL) instead of `127.0.0.1` in the menu, and start the servers with
@@ -35,6 +39,7 @@ in WSL) instead of `127.0.0.1` in the menu, and start the servers with
 | `game/main.tscn`, `main.gd` | The only scene. The level is always loaded, the menu sits on top, the HUD shows while in a room. The host spawns a player for each peer. |
 | `game/player.tscn`, `player.gd` | A player, named after its peer ID. That peer moves it; its `MultiplayerSynchronizer` sends the position and facing to the others. |
 | `menu/menu.tscn`, `menu.gd` | Name, host, join, room list, and the lobby and relay addresses. |
+| `menu/voice_settings.gd` | Voice mode, sensitivity with a level meter, microphone and effect. Shown in the menu and in the room panel. |
 | `tests/bot.gd` | Lets two copies play by themselves, for automated tests. Delete the folder if you don't want it. |
 
 Three things to keep when changing it:
@@ -47,6 +52,11 @@ Three things to keep when changing it:
   gives each player its own node. That feels instant but trusts the client's
   position, which is normal for friend games. For a competitive game, move
   players on the host instead.
+- **Voice settings belong to the game.** NodeTunnel sends the microphone and
+  plays others (`Voice` in `player.tscn`, a `NodeTunnelVoiceSpeaker3D` on the
+  head, so voices fade with distance). The push-to-talk key, the settings, and
+  who gets which effect are in `net.gd`; effects travel through the host like
+  names.
 - **The level never unloads while in a room.** Nodes the spawner manages must
   exist on every machine at the same path. If you add more levels, change them
   on the host and let the spawner (or an RPC) bring everyone along.
@@ -69,5 +79,6 @@ With the servers running:
 godot --headless --path . -- --bot=host --name=Host --code-file=/tmp/code --host
 godot --headless --path . -- --bot=guest --name=Guest --code-file=/tmp/code
 ```
-Both exit with 0 when the host saw the guest join, chat and walk, and the
-guest saw both players, the host's chat, and then the kick.
+Both exit with 0 when the host saw the guest join, chat, walk and talk (a
+test tone with push to talk and the monster effect), and the guest saw both
+players, the host's chat, and then the kick.

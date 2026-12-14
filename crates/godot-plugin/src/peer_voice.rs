@@ -1,112 +1,156 @@
 //! Voice for a `NodeTunnelPeer`: sends this player's microphone to the
 //! room, and keeps a jitter buffer for every other player who talks.
 
-use std::collections::HashMap;
-use std::time::Instant;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use godot::builtin::{StringName, VarDictionary};
 use godot::classes::{AudioServer, Engine, Node, SceneTree};
 use godot::global::godot_error;
 use godot::obj::Singleton;
-use nodetunnel_voice::{is_dtx, EncoderConfig, VoiceEncoder, VoiceReceiver};
+use nodetunnel_voice::{EncoderConfig, GateConfig, Outgoing, SendStats, TransmitMode, VoiceReceiver, VoiceSender};
 
 use crate::relay_client::client::RelayClient;
-use crate::voice_io::{rms, smooth, MicInput, TONE_HZ};
+use crate::voice_io::{smooth, MicInput, TONE_HZ};
+
+/// A player counts as talking until this long after their last packet.
+/// Senders stop sending in pauses, so this is also how a pause is noticed.
+const TALK_HOLD: Duration = Duration::from_millis(250);
+/// After the microphone failed to open, how long before trying again. Only
+/// the first failure is logged.
+const MIC_RETRY: Duration = Duration::from_secs(5);
 
 /// What the game set on the peer, read on every poll.
 pub struct VoiceSettings {
     pub enabled: bool,
     pub test_tone: bool,
     pub bitrate: i32,
+    pub mode: TransmitMode,
+    pub transmit: bool,
+    pub activity_threshold: f32,
 }
 
 struct Sender {
     mic: MicInput,
-    encoder: VoiceEncoder,
+    voice: VoiceSender,
     test_tone: bool,
     bitrate: i32,
     input: Vec<f32>,
+    out: Vec<Outgoing>,
     last_read: Instant,
-}
-
-#[derive(Default)]
-struct SendStats {
-    started: Option<Instant>,
-    frames: u64,
-    sent: u64,
-    skipped_silent: u64,
-    bytes: u64,
-    input_rms: f32,
 }
 
 #[derive(Default)]
 pub struct PeerVoice {
     sender: Option<Sender>,
-    /// Next frame number. Kept when the microphone reopens, so receivers
+    /// Next frame number, kept while the microphone is closed so receivers
     /// never see numbers go backwards.
     seq: u16,
+    /// Counters of senders already closed.
+    closed_stats: SendStats,
+    started: Option<Instant>,
+    input_rms: f32,
     receivers: HashMap<i32, VoiceReceiver>,
-    stats: SendStats,
+    /// When each player's last voice packet arrived.
+    last_heard: HashMap<i32, Instant>,
+    /// Players currently talking, this player included.
+    talking: HashSet<i32>,
+    /// Talking changes not yet announced: (player, talking).
+    changes: Vec<(i32, bool)>,
+    /// When opening the microphone last failed, while it keeps failing, and
+    /// whether that was for the test tone.
+    mic_failed: Option<(Instant, bool)>,
 }
 
 impl PeerVoice {
     /// Opens or closes the microphone to match `settings`, and sends what it
-    /// recorded since the last call. Only sends while `in_room`.
-    pub fn update(&mut self, settings: &VoiceSettings, in_room: bool, relay: &mut RelayClient) {
+    /// recorded since the last call. Only sends while `in_room`. `me` is this
+    /// player's ID, for the talking signals.
+    pub fn update(&mut self, settings: &VoiceSettings, in_room: bool, me: i32, relay: &mut RelayClient) {
         let wanted = settings.enabled && in_room;
         let stale = self
             .sender
             .as_ref()
             .is_some_and(|s| s.test_tone != settings.test_tone || s.bitrate != settings.bitrate);
         if !wanted || stale {
-            if let Some(sender) = self.sender.take() {
-                sender.mic.close();
+            self.close_sender();
+        }
+        // Turning voice off and on, joining a room or switching to the tone
+        // tries the microphone again right away.
+        if !wanted || self.mic_failed.is_some_and(|(_, tone)| tone != settings.test_tone) {
+            self.mic_failed = None;
+        }
+        let retry_due = self.mic_failed.is_none_or(|(at, _)| at.elapsed() >= MIC_RETRY);
+        if wanted && self.sender.is_none() && retry_due {
+            self.sender = open_sender(settings, self.seq, self.mic_failed.is_none());
+            self.mic_failed = if self.sender.is_some() { None } else { Some((Instant::now(), settings.test_tone)) };
+            if self.sender.is_some() && self.started.is_none() {
+                self.started = Some(Instant::now());
             }
         }
-        if wanted && self.sender.is_none() {
-            self.sender = open_sender(settings);
-            if self.sender.is_some() && self.stats.started.is_none() {
-                self.stats.started = Some(Instant::now());
-            }
-        }
-        let Some(sender) = self.sender.as_mut() else { return };
 
+        if let Some(sender) = self.sender.as_mut() {
+            let gate = &mut sender.voice.gate;
+            gate.config.mode = settings.mode;
+            gate.config.threshold = settings.activity_threshold.max(0.0);
+            gate.transmit = settings.transmit;
+
+            let now = Instant::now();
+            let delta = now.duration_since(sender.last_read).as_secs_f64();
+            sender.last_read = now;
+            sender.input.clear();
+            sender.out.clear();
+            sender.mic.read(delta, &mut sender.input);
+            if let Err(e) = sender.voice.push(&sender.input, &mut sender.out) {
+                godot_error!("[NodeTunnel] Voice encoder error: {}", e);
+            }
+            self.input_rms = smooth(self.input_rms, sender.voice.gate.level(), 0.2);
+            for packet in sender.out.drain(..) {
+                if let Err(e) = relay.send_voice(packet.seq, packet.opus) {
+                    godot_error!("[NodeTunnel] Failed to send voice: {}", e);
+                }
+            }
+        }
+
+        let me_talking = self.sender.as_ref().is_some_and(|s| s.voice.is_transmitting());
+        self.set_talking(me, me_talking);
         let now = Instant::now();
-        let delta = now.duration_since(sender.last_read).as_secs_f64();
-        sender.last_read = now;
-        sender.input.clear();
-        sender.mic.read(delta, &mut sender.input);
-        self.stats.input_rms = smooth(self.stats.input_rms, rms(&sender.input), 0.2);
+        let quiet: Vec<i32> = self
+            .last_heard
+            .iter()
+            .filter(|(_, at)| now.duration_since(**at) > TALK_HOLD)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in quiet {
+            self.last_heard.remove(&id);
+            self.set_talking(id, false);
+        }
+    }
 
-        let mut frames = Vec::new();
-        let Sender { encoder, input, .. } = sender;
-        let seq = &mut self.seq;
-        let encoded = encoder.push(input, |packet| {
-            // Every frame takes a number, sent or not, so receivers can tell
-            // a silent gap from a lost packet.
-            let this = *seq;
-            *seq = seq.wrapping_add(1);
-            if !is_dtx(packet) {
-                frames.push((this, packet.to_vec()));
-            } else {
-                frames.push((this, Vec::new()));
-            }
-        });
-        if let Err(e) = encoded {
-            godot_error!("[NodeTunnel] Voice encoder error: {}", e);
+    fn close_sender(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            sender.mic.close();
+            self.seq = sender.voice.next_seq();
+            let s = sender.voice.stats();
+            let c = &mut self.closed_stats;
+            c.frames += s.frames;
+            c.sent += s.sent;
+            c.gated += s.gated;
+            c.silent += s.silent;
+            c.bytes += s.bytes;
         }
-        for (seq, opus) in frames {
-            self.stats.frames += 1;
-            if opus.is_empty() {
-                self.stats.skipped_silent += 1;
-                continue;
-            }
-            self.stats.bytes += opus.len() as u64;
-            match relay.send_voice(seq, opus) {
-                Ok(()) => self.stats.sent += 1,
-                Err(e) => godot_error!("[NodeTunnel] Failed to send voice: {}", e),
-            }
+    }
+
+    fn set_talking(&mut self, id: i32, on: bool) {
+        let changed = if on { self.talking.insert(id) } else { self.talking.remove(&id) };
+        if changed {
+            self.changes.push((id, on));
         }
+    }
+
+    /// Talking changes since the last call, oldest first.
+    pub fn take_talking_changes(&mut self) -> Vec<(i32, bool)> {
+        std::mem::take(&mut self.changes)
     }
 
     pub fn receive(&mut self, speaker: i32, seq: u16, opus: &[u8]) {
@@ -123,19 +167,28 @@ impl PeerVoice {
                 }
             }
         };
-        receiver.push(seq, opus, Instant::now());
+        let now = Instant::now();
+        receiver.push(seq, opus, now);
+        self.last_heard.insert(speaker, now);
+        self.set_talking(speaker, true);
     }
 
     pub fn peer_left(&mut self, peer_id: i32) {
         self.receivers.remove(&peer_id);
+        self.last_heard.remove(&peer_id);
+        self.set_talking(peer_id, false);
     }
 
     /// Closes the microphone and forgets every speaker.
     pub fn clear(&mut self) {
-        if let Some(sender) = self.sender.take() {
-            sender.mic.close();
-        }
+        self.close_sender();
         self.receivers.clear();
+        self.last_heard.clear();
+        let mut ids: Vec<i32> = self.talking.iter().copied().collect();
+        ids.sort();
+        for id in ids {
+            self.set_talking(id, false);
+        }
     }
 
     /// Decodes the next 20 ms from `peer_id` into `out`. False while that
@@ -151,8 +204,10 @@ impl PeerVoice {
         }
     }
 
+    /// True while `peer_id` is talking: packets from them are arriving, or,
+    /// for this player, the microphone is being sent.
     pub fn is_talking(&self, peer_id: i32) -> bool {
-        self.receivers.get(&peer_id).is_some_and(|r| r.is_playing())
+        self.talking.contains(&peer_id)
     }
 
     pub fn receiver_stats(&self, peer_id: i32) -> VarDictionary {
@@ -173,15 +228,27 @@ impl PeerVoice {
 
     pub fn stats(&self) -> VarDictionary {
         let mut d = VarDictionary::new();
-        let s = &self.stats;
-        let seconds = s.frames as f32 * nodetunnel_voice::FRAME_MS as f32 / 1000.0;
+        let mut s = self.closed_stats;
+        if let Some(sender) = &self.sender {
+            let c = sender.voice.stats();
+            s.frames += c.frames;
+            s.sent += c.sent;
+            s.gated += c.gated;
+            s.silent += c.silent;
+            s.bytes += c.bytes;
+        }
+        let seconds = s.sent as f32 * nodetunnel_voice::FRAME_MS as f32 / 1000.0;
         d.set("sending", self.sender.is_some());
+        d.set("transmitting", self.sender.as_ref().is_some_and(|s| s.voice.is_transmitting()));
         d.set("source", self.sender.as_ref().map_or("", |s| s.mic.label()));
         d.set("frames", s.frames as i64);
         d.set("sent", s.sent as i64);
-        d.set("skipped_silent", s.skipped_silent as i64);
+        d.set("gated", s.gated as i64);
+        d.set("skipped_silent", s.silent as i64);
+        // While transmitting: idle time doesn't lower it.
         d.set("kbps", if seconds > 0.0 { s.bytes as f32 * 8.0 / seconds / 1000.0 } else { 0.0 });
-        d.set("input_level", s.input_rms);
+        d.set("input_level", self.input_rms);
+        d.set("noise_floor", self.sender.as_ref().map_or(0.0, |s| s.voice.gate.noise_floor()));
         let mut speakers = VarDictionary::new();
         for &peer in self.receivers.keys() {
             speakers.set(peer, &self.receiver_stats(peer));
@@ -191,7 +258,7 @@ impl PeerVoice {
     }
 }
 
-fn open_sender(settings: &VoiceSettings) -> Option<Sender> {
+fn open_sender(settings: &VoiceSettings, first_seq: u16, report: bool) -> Option<Sender> {
     // On Godot 4.5 and older the microphone needs a player node in the tree.
     let mut root = Engine::singleton()
         .get_main_loop()
@@ -199,15 +266,17 @@ fn open_sender(settings: &VoiceSettings) -> Option<Sender> {
         .and_then(|t| t.get_root())?
         .upcast::<Node>();
     let tone = settings.test_tone.then_some(TONE_HZ);
-    let mic = MicInput::open(tone, &StringName::from("VoiceIn"), &mut root).ok()?;
+    let mic = MicInput::open(tone, &StringName::from("VoiceIn"), &mut root, report).ok()?;
     let config = EncoderConfig { bitrate: settings.bitrate.max(0) as u32, ..Default::default() };
-    match VoiceEncoder::new(mic.rate(), config) {
-        Ok(encoder) => Some(Sender {
+    let gate = GateConfig { mode: settings.mode, ..Default::default() };
+    match VoiceSender::new(mic.rate(), config, gate, first_seq) {
+        Ok(voice) => Some(Sender {
             mic,
-            encoder,
+            voice,
             test_tone: settings.test_tone,
             bitrate: settings.bitrate,
             input: Vec::new(),
+            out: Vec::new(),
             last_read: Instant::now(),
         }),
         Err(e) => {

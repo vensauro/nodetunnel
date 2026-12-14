@@ -84,14 +84,27 @@ impl VoiceEncoder {
 
     /// Feeds mono samples and calls `on_packet` for every finished frame.
     pub fn push(&mut self, input: &[f32], mut on_packet: impl FnMut(&[u8])) -> Result<(), VoiceError> {
+        self.push_frames(input, |_| (), |packet, ()| on_packet(packet))
+    }
+
+    /// Like [`Self::push`], but `prepare` sees every 20 ms frame at 48 kHz
+    /// before it is encoded and may change it. What it returns is passed to
+    /// `on_packet` with that frame's packet.
+    pub fn push_frames<T>(
+        &mut self,
+        input: &[f32],
+        mut prepare: impl FnMut(&mut [f32]) -> T,
+        mut on_packet: impl FnMut(&[u8], T),
+    ) -> Result<(), VoiceError> {
         self.resampled.clear();
         self.resampler.process(input, &mut self.resampled);
         self.pcm48.extend_from_slice(&self.resampled);
         let mut used = 0;
         while self.pcm48.len() - used >= FRAME_SAMPLES {
-            let frame = &self.pcm48[used..used + FRAME_SAMPLES];
+            let frame = &mut self.pcm48[used..used + FRAME_SAMPLES];
+            let note = prepare(frame);
             let len = self.opus.encode_float_to_slice(frame, &mut self.packet[..])?;
-            on_packet(&self.packet[..len]);
+            on_packet(&self.packet[..len], note);
             used += FRAME_SAMPLES;
         }
         self.pcm48.drain(..used);

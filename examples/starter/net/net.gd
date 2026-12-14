@@ -18,6 +18,10 @@ signal rooms_listed(rooms: Array)
 ## The host decided who is in the room; see [member players].
 signal players_changed
 signal chat_received(from: String, text: String)
+## Player [param id] started or stopped talking. This player too.
+signal talking_changed(id: int, talking: bool)
+## The host changed someone's voice effect; see [member voice_effects].
+signal voice_effects_changed
 signal _login_finished(ok: bool)
 
 const APP_ID := "starter"
@@ -26,6 +30,8 @@ const CONNECT_TIMEOUT_SEC := 10.0
 const MAX_NAME_LEN := 24
 const MAX_CHAT_LEN := 200
 const JOIN_TRIES := 3
+
+enum VoiceMode { PUSH_TO_TALK, VOICE_ACTIVITY, OFF }
 
 ## Empty: no lobby, connect straight to [member relay_address].
 var lobby_url := "http://127.0.0.1:8090"
@@ -37,6 +43,18 @@ var room_code := ""
 var players := {}
 ## Why the last room ended, for the menu to show.
 var last_reason := ""
+
+## Voice settings, saved with the others. Change them with the set_ functions.
+var voice_mode := VoiceMode.VOICE_ACTIVITY
+## Voice activity: the quietest microphone level that counts as speech.
+var voice_sensitivity := 0.01
+## The effect this player picked for their own voice (a preset of
+## NodeTunnelVoiceEffects), empty for none.
+var voice_effect := &""
+## Everyone's voice effect by peer ID. The host decides them.
+var voice_effects := {}
+## Peer IDs of the players talking now, this player included.
+var talking := {}
 
 var peer: NodeTunnelPeer
 var _lobby: NodeTunnelLobby
@@ -57,6 +75,12 @@ func _ready() -> void:
 		lobby_url = settings.get_value("net", "lobby_url", lobby_url)
 		relay_address = settings.get_value("net", "relay_address", relay_address)
 		player_name = settings.get_value("net", "player_name", player_name)
+		voice_mode = settings.get_value("voice", "mode", voice_mode)
+		voice_sensitivity = settings.get_value("voice", "sensitivity", voice_sensitivity)
+		voice_effect = settings.get_value("voice", "effect", voice_effect)
+		var mic: String = settings.get_value("voice", "mic", "")
+		if mic in AudioServer.get_input_device_list():
+			AudioServer.input_device = mic
 	if player_name.is_empty():
 		player_name = "Player%d" % randi_range(100, 999)
 		save_settings()
@@ -75,7 +99,66 @@ func save_settings() -> void:
 	settings.set_value("net", "lobby_url", lobby_url)
 	settings.set_value("net", "relay_address", relay_address)
 	settings.set_value("net", "player_name", player_name)
+	settings.set_value("voice", "mode", voice_mode)
+	settings.set_value("voice", "sensitivity", voice_sensitivity)
+	settings.set_value("voice", "effect", voice_effect)
+	settings.set_value("voice", "mic", AudioServer.input_device)
 	settings.save(SETTINGS_PATH)
+
+
+func _process(_delta: float) -> void:
+	# Push to talk. The library only sends while voice_transmit is on; the
+	# key, and not talking while typing in the chat, are the game's choice.
+	if peer and voice_mode == VoiceMode.PUSH_TO_TALK:
+		var typing := get_viewport().gui_get_focus_owner() is LineEdit
+		peer.voice_transmit = not typing and Input.is_action_pressed("talk")
+
+
+func set_voice_mode(mode: VoiceMode) -> void:
+	voice_mode = mode
+	save_settings()
+	_apply_voice()
+
+
+func set_voice_sensitivity(value: float) -> void:
+	voice_sensitivity = value
+	save_settings()
+	_apply_voice()
+
+
+func set_microphone(device: String) -> void:
+	AudioServer.input_device = device
+	save_settings()
+
+
+## Picks the effect for this player's voice. Others hear it once the host
+## has passed it on.
+func set_voice_effect(preset: StringName) -> void:
+	voice_effect = preset
+	save_settings()
+	if not _in_room:
+		return
+	if multiplayer.is_server():
+		_set_voice_effect_of(1, preset)
+	else:
+		_ask_voice_effect.rpc_id(1, preset)
+
+
+## Microphone level and noise, 0 to 1, for a meter. Zero when not sending.
+func voice_levels() -> Vector2:
+	if not peer:
+		return Vector2.ZERO
+	var stats := peer.get_voice_stats()
+	return Vector2(stats.get("input_level", 0.0), stats.get("noise_floor", 0.0))
+
+
+func _apply_voice() -> void:
+	if not peer:
+		return
+	peer.voice_enabled = voice_mode != VoiceMode.OFF
+	peer.voice_mode = NodeTunnelPeer.VOICE_MANUAL if voice_mode == VoiceMode.PUSH_TO_TALK else NodeTunnelPeer.VOICE_ACTIVITY
+	peer.voice_activity_threshold = voice_sensitivity
+	peer.voice_transmit = false
 
 
 func is_busy() -> bool:
@@ -194,6 +277,9 @@ func _start(code: String) -> void:
 	peer.room_connected.connect(_on_room_connected.bind(peer))
 	peer.error.connect(_on_error.bind(peer))
 	peer.forced_disconnect.connect(_on_forced_disconnect.bind(peer))
+	peer.peer_started_talking.connect(_on_talking.bind(peer, true))
+	peer.peer_stopped_talking.connect(_on_talking.bind(peer, false))
+	_apply_voice()
 	var err: Error
 	if ticket.is_empty():
 		err = peer.connect_to_relay(relay_address, APP_ID)
@@ -256,10 +342,13 @@ func _on_room_connected(from: NodeTunnelPeer) -> void:
 	_in_room = true
 	room_code = peer.room_id
 	players = {}
+	voice_effects = {}
 	if multiplayer.is_server():
 		players[1] = player_name
+		if voice_effect:
+			voice_effects[1] = voice_effect
 	else:
-		_hello.rpc_id(1, player_name)
+		_hello.rpc_id(1, player_name, voice_effect)
 	status_changed.emit("In room %s" % room_code)
 	room_joined.emit()
 
@@ -291,6 +380,10 @@ func _close(reason: String) -> void:
 			old.close()
 	room_code = ""
 	players = {}
+	voice_effects = {}
+	for id in talking.keys():
+		talking.erase(id)
+		talking_changed.emit(id, false)
 	last_reason = reason
 	if reason:
 		status_changed.emit(reason)
@@ -304,14 +397,27 @@ func _room_name(metadata: String) -> String:
 	return metadata
 
 
+func _on_talking(id: int, from: NodeTunnelPeer, on: bool) -> void:
+	if from != peer:
+		return
+	if on:
+		talking[id] = true
+	else:
+		talking.erase(id)
+	talking_changed.emit(id, on)
+
+
 func _on_peer_disconnected(id: int) -> void:
 	if multiplayer.is_server() and players.erase(id):
+		voice_effects.erase(id)
 		_set_players.rpc(players)
+		_set_voice_effects.rpc(voice_effects)
 		players_changed.emit()
+		voice_effects_changed.emit()
 
 
 @rpc("any_peer", "reliable")
-func _hello(name: String) -> void:
+func _hello(name: String, effect: StringName) -> void:
 	if not multiplayer.is_server():
 		return
 	var id := multiplayer.get_remote_sender_id()
@@ -319,6 +425,33 @@ func _hello(name: String) -> void:
 	players[id] = name if name else "Player %d" % id
 	_set_players.rpc(players)
 	players_changed.emit()
+	_set_voice_effect_of(id, effect)
+
+
+# Voice effects are player state like names: the player asks, the host checks
+# and tells everyone, late joiners included. A game could also set them from
+# its rules here (the monster's voice), with no change to NodeTunnel.
+@rpc("any_peer", "reliable")
+func _ask_voice_effect(effect: StringName) -> void:
+	if multiplayer.is_server():
+		_set_voice_effect_of(multiplayer.get_remote_sender_id(), effect)
+
+
+func _set_voice_effect_of(id: int, effect: StringName) -> void:
+	if effect and effect not in NodeTunnelVoiceEffects.PRESETS:
+		return
+	if effect:
+		voice_effects[id] = effect
+	else:
+		voice_effects.erase(id)
+	_set_voice_effects.rpc(voice_effects)
+	voice_effects_changed.emit()
+
+
+@rpc("authority", "reliable")
+func _set_voice_effects(effects: Dictionary) -> void:
+	voice_effects = effects
+	voice_effects_changed.emit()
 
 
 @rpc("authority", "reliable")

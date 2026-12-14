@@ -132,7 +132,7 @@ impl NodeTunnelVoiceLoopback {
         let tone = self.test_tone.then_some(TONE_HZ);
         let input_bus = self.input_bus.clone();
         let mut parent = self.base().clone().upcast::<Node>();
-        let mic = match MicInput::open(tone, &input_bus, &mut parent) {
+        let mic = match MicInput::open(tone, &input_bus, &mut parent, true) {
             Ok(mic) => mic,
             Err(e) => return e,
         };

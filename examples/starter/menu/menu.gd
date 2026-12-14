@@ -28,6 +28,9 @@ func _ready() -> void:
 	Net.rooms_listed.connect(_on_rooms_listed)
 	Net.room_left.connect(_on_room_left)
 
+	# Voice settings under the server addresses.
+	%RelayEdit.get_parent().add_child(VoiceSettings.new())
+
 	_apply_command_line()
 	if not Net.is_busy():
 		_refresh()

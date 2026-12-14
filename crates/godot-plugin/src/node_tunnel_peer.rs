@@ -13,6 +13,7 @@ use godot::obj::{Base, WithUserSignals};
 use nodetunnel_protocol::secure::SessionKey;
 use nodetunnel_protocol::serialize::{MAX_STRING_LEN, MAX_TICKET_LEN};
 use crate::peer_voice::{PeerVoice, VoiceSettings};
+use nodetunnel_voice::{GateConfig, TransmitMode};
 use crate::relay_client::client::RelayClient;
 use crate::relay_client::events::RelayEvent;
 use crate::transport::client::ClientTransport;
@@ -68,6 +69,26 @@ pub(crate) struct NodeTunnelPeer {
     /// Opus bitrate for voice, in bits per second.
     #[var]
     voice_bitrate: i32,
+    /// When the microphone is sent: [constant VOICE_ALWAYS],
+    /// [constant VOICE_ACTIVITY] (while the player speaks, the default) or
+    /// [constant VOICE_MANUAL] (while [member voice_transmit] is on, for push
+    /// to talk).
+    #[var]
+    voice_mode: i32,
+    /// In [constant VOICE_MANUAL] mode, sends while true. Set it from your
+    /// push-to-talk key:
+    /// [codeblock]
+    /// peer.voice_transmit = Input.is_action_pressed("talk")
+    /// [/codeblock]
+    /// Sending goes on for 200 ms after it turns off, so the last word isn't cut.
+    #[var]
+    voice_transmit: bool,
+    /// In [constant VOICE_ACTIVITY] mode, the quietest microphone level that
+    /// counts as speech (RMS, 0 to 1; [code]input_level[/code] in
+    /// [method get_voice_stats] is on the same scale). Speech must also stand
+    /// out from the background noise, which is measured all the time.
+    #[var]
+    voice_activity_threshold: f32,
 
     credential: Credential,
     unique_id: i32,
@@ -101,6 +122,25 @@ impl NodeTunnelPeer {
     /// Emitted when the client is forcibly disconnected from relay.
     #[signal]
     fn forced_disconnect();
+
+    /// Emitted when [param peer_id] starts talking. Also emitted for this
+    /// player, with its own ID, when its microphone starts being sent.
+    #[signal]
+    fn peer_started_talking(peer_id: i64);
+
+    /// Emitted when [param peer_id] stops talking.
+    #[signal]
+    fn peer_stopped_talking(peer_id: i64);
+
+    /// Sends the microphone all the time (Opus still skips plain silence).
+    #[constant]
+    const VOICE_ALWAYS: i32 = 0;
+    /// Sends while the player speaks.
+    #[constant]
+    const VOICE_ACTIVITY: i32 = 1;
+    /// Sends while [member voice_transmit] is true.
+    #[constant]
+    const VOICE_MANUAL: i32 = 2;
 
     /// Emitted after the rooms requested are received.
     /// Each entry in [param rooms] has an [code]id[/code] and [code]metadata[/code].
@@ -290,15 +330,18 @@ impl NodeTunnelPeer {
         }
     }
 
-    /// True while [param peer_id]'s voice is playing (they're talking, or
-    /// the last words are still coming out).
+    /// True while [param peer_id] is talking: their voice packets are
+    /// arriving. With this player's own ID, true while its microphone is sent.
+    /// See [signal peer_started_talking].
     #[func]
     pub(crate) fn is_peer_talking(&self, peer_id: i32) -> bool {
         self.voice.is_talking(peer_id)
     }
 
     /// Voice counters: what this player sent ([code]sent[/code],
-    /// [code]skipped_silent[/code], [code]kbps[/code], [code]input_level[/code])
+    /// [code]gated[/code], [code]skipped_silent[/code], [code]kbps[/code],
+    /// [code]transmitting[/code], [code]input_level[/code],
+    /// [code]noise_floor[/code])
     /// and, under [code]speakers[/code], each other player's jitter buffer
     /// ([code]received[/code], [code]played[/code], [code]fec[/code],
     /// [code]concealed[/code], [code]late[/code], [code]buffered_ms[/code]…).
@@ -444,6 +487,9 @@ impl IMultiplayerPeerExtension for NodeTunnelPeer {
             voice_enabled: false,
             voice_test_tone: false,
             voice_bitrate: 24_000,
+            voice_mode: Self::VOICE_ACTIVITY,
+            voice_transmit: false,
+            voice_activity_threshold: GateConfig::default().threshold,
             voice: PeerVoice::default(),
             base,
         }
@@ -564,10 +610,19 @@ impl IMultiplayerPeerExtension for NodeTunnelPeer {
             enabled: self.voice_enabled,
             test_tone: self.voice_test_tone,
             bitrate: self.voice_bitrate,
+            mode: match self.voice_mode {
+                Self::VOICE_ALWAYS => TransmitMode::Always,
+                Self::VOICE_MANUAL => TransmitMode::Manual,
+                _ => TransmitMode::Activity,
+            },
+            transmit: self.voice_transmit,
+            activity_threshold: self.voice_activity_threshold,
         };
         let in_room = self.connection_status == ConnectionStatus::CONNECTED;
-        self.voice.update(&settings, in_room, &mut self.relay_client);
+        self.voice.update(&settings, in_room, self.unique_id, &mut self.relay_client);
+        self.emit_talking_changes();
     }
+
 
     fn close(&mut self) {
         if self.connection_status == ConnectionStatus::DISCONNECTED || !self.relay_client.is_connected() {
@@ -582,6 +637,7 @@ impl IMultiplayerPeerExtension for NodeTunnelPeer {
         }
 
         self.voice.clear();
+        self.emit_talking_changes();
         self.relay_client.disconnect();
         self.incoming_packets.clear();
         self.departed_peers.clear();
@@ -614,6 +670,16 @@ impl IMultiplayerPeerExtension for NodeTunnelPeer {
 }
 
 impl NodeTunnelPeer {
+    fn emit_talking_changes(&mut self) {
+        for (id, talking) in self.voice.take_talking_changes() {
+            if talking {
+                self.signals().peer_started_talking().emit(id as i64);
+            } else {
+                self.signals().peer_stopped_talking().emit(id as i64);
+            }
+        }
+    }
+
     /// Decodes the next 20 ms of [param peer_id]'s voice. False while they're quiet.
     pub(crate) fn pull_voice(&mut self, peer_id: i32, out: &mut Vec<f32>) -> bool {
         self.voice.pull(peer_id, out)

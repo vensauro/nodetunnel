@@ -38,17 +38,21 @@ pub struct MicInput {
 impl MicInput {
     /// Opens the microphone, or a tone of `tone_hz` when that is set.
     /// `parent` holds the microphone player on Godot versions that need one.
-    pub fn open(tone_hz: Option<f32>, input_bus: &StringName, parent: &mut Gd<Node>) -> Result<Self, Error> {
+    /// Problems are logged only when `report` is set, so callers that retry
+    /// don't repeat them.
+    pub fn open(tone_hz: Option<f32>, input_bus: &StringName, parent: &mut Gd<Node>, report: bool) -> Result<Self, Error> {
         let mut server = AudioServer::singleton();
         let mix_rate = server.get_mix_rate().round() as u32;
-        if mix_rate == 0 {
+        if mix_rate == 0 && report {
             godot_error!("[NodeTunnel] Audio mix rate is 0; is the audio driver running?");
+        }
+        if mix_rate == 0 {
             return Err(Error::ERR_UNAVAILABLE);
         }
         if let Some(hz) = tone_hz {
             return Ok(Self { source: Source::Tone { phase: 0.0, carry: 0.0, hz }, rate: mix_rate });
         }
-        if !ProjectSettings::singleton().get_setting("audio/driver/enable_input").booleanize() {
+        if report && !ProjectSettings::singleton().get_setting("audio/driver/enable_input").booleanize() {
             godot_warn!(
                 "[NodeTunnel] Microphone input is off. Turn on audio/driver/enable_input in the \
                  project settings, or use a test tone instead."
@@ -58,7 +62,9 @@ impl MicInput {
         if server.has_method("get_input_frames") {
             let err = server.call("set_input_device_active", &[true.to_variant()]).to::<Error>();
             if err != Error::OK {
-                godot_error!("[NodeTunnel] Could not open the microphone: {:?}", err);
+                if report {
+                    godot_error!("[NodeTunnel] Could not open the microphone: {:?}", err);
+                }
                 return Err(err);
             }
             let rate = server.call("get_input_mix_rate", &[]).to::<f64>().round() as u32;
@@ -70,7 +76,7 @@ impl MicInput {
             return Ok(Self { source: Source::Direct, rate: if rate > 0 { rate } else { mix_rate } });
         }
 
-        if server.get_speaker_mode() != SpeakerMode::STEREO {
+        if report && server.get_speaker_mode() != SpeakerMode::STEREO {
             godot_warn!(
                 "[NodeTunnel] Output isn't stereo, so on this Godot version the captured \
                  microphone repeats and sounds choppy. Use Godot 4.6 or later, or stereo output."

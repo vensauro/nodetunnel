@@ -190,10 +190,54 @@ finds the peer through `multiplayer.multiplayer_peer`:
 $Head/NodeTunnelVoiceSpeaker3D.peer_id = player_peer_id
 ```
 
-Put effects on a speaker's bus to change how that player sounds (radio,
-monster, cave). `peer.is_peer_talking(id)` tells you who is talking, and
-`peer.get_voice_stats()` gives bitrate and, per player, frames played,
-recovered and concealed.
+**When the microphone is sent** is set by `peer.voice_mode`:
+
+| Mode | Sends | Game code |
+|---|---|---|
+| `VOICE_ACTIVITY` (default) | while the player speaks | maybe a sensitivity slider for `voice_activity_threshold` |
+| `VOICE_MANUAL` | while `voice_transmit` is true | the push-to-talk key |
+| `VOICE_ALWAYS` | all the time (Opus still skips silence) | nothing |
+
+```gdscript
+peer.voice_mode = NodeTunnelPeer.VOICE_MANUAL
+func _process(_delta):
+    peer.voice_transmit = Input.is_action_pressed("talk")
+```
+
+Voice activity measures the background noise all the time, so a fan or
+traffic doesn't keep it open; speech must be louder than both the threshold
+and the noise. It keeps sending 300 ms after the last word, push to talk
+200 ms after the key is released, and both send the 40 ms before they opened,
+so first and last syllables aren't cut. The last packet fades out.
+
+**Who is talking:** `peer_started_talking(id)` and `peer_stopped_talking(id)`
+fire for every player, this one included (with its own ID, while its
+microphone is sent). `peer.is_peer_talking(id)` asks the same. Other
+players count as talking while their packets arrive.
+
+**Effects:** each speaker plays on a bus, so effects on it change how that
+player sounds. `NodeTunnelVoiceEffects` (GDScript, in the addon) has
+presets built from Godot's own effects (radio, cave, underwater, monster,
+deep, chipmunk, ghost) and gives each speaker its own bus:
+
+```gdscript
+NodeTunnelVoiceEffects.apply($Head/Voice, [&"monster"])
+NodeTunnelVoiceEffects.apply($Head/Voice, [&"monster", &"cave"])  # stacked
+NodeTunnelVoiceEffects.apply($Head/Voice, [])                     # none
+```
+
+Which player gets which effect is game state: send it with an RPC like any
+other, and apply it on every machine. NodeTunnel doesn't send it.
+
+**Microphone:** Godot picks it: `AudioServer.get_input_device_list()` and
+`AudioServer.input_device`. To mute someone for yourself, lower or free
+their speaker; to deafen, mute the speakers' bus.
+
+`peer.get_voice_stats()` gives what this player sent (`sent`, `gated`,
+`kbps`, `input_level`, `noise_floor`, `transmitting`) and, per other player,
+frames played, recovered and concealed. The examples' starter kit shows all
+of this in a game: push to talk on V, a settings panel, effects per player,
+and names that light up while talking.
 
 How it works: the microphone is encoded with Opus (20 ms frames, about
 24 kbit/s) and sent unreliably to the relay, which forwards it to everyone
