@@ -4,7 +4,7 @@ use tracing::{debug, info, warn};
 use crate::config::auth::AuthSettings;
 use crate::config::loader::Config;
 use nodetunnel_protocol::packet::Packet;
-use nodetunnel_protocol::secure::{self, Hello, SecureSession};
+use nodetunnel_protocol::secure::{self, DirectKey, Hello, SecureSession};
 use nodetunnel_ticket::{RelayKey, Ticket};
 use crate::relay::apps::Apps;
 use crate::relay::clients::{ClientState, Clients, Player};
@@ -18,6 +18,15 @@ use crate::udp::paper_interface::PaperInterface;
 
 // Counts authenticated clients, so random traffic cannot fill the slots.
 const MAX_PLAYERS: usize = 100;
+/// How far a DIRECT's clock may be from the relay's. Also how long it is
+/// remembered, so a copy is refused.
+const DIRECT_CLOCK_SKEW_SECS: i64 = 300;
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
 
 // Error messages quote client input and must fit the client's MAX_STRING_LEN.
 // 64 chars of up to 4 bytes each always fits in 256 bytes.
@@ -32,8 +41,13 @@ pub struct AuthState {
     pub settings: AuthSettings,
     /// Opens the session keys in tickets. New on every start.
     pub relay_key: RelayKey,
+    /// Opens the session keys in DIRECT hellos. From `encryption_key_file`.
+    pub direct_key: Option<DirectKey>,
     pub whitelist: Whitelist,
     pub replay: ReplayCache,
+    /// The same for DIRECT hellos, apart: anyone can make those with the
+    /// public key, and a flood of them must not lock out lobby tickets.
+    pub direct_replay: ReplayCache,
     /// `BANNED_IPS`: refused before any other check.
     pub banned_ips: Vec<ipnet::IpNet>,
     /// Players the lobby banned, from heartbeat replies.
@@ -164,7 +178,12 @@ impl<'a> AuthHandler<'a> {
             return;
         }
 
-        match self.check_hello(&hello, datagram) {
+        let checked = if hello.direct {
+            self.check_direct(&hello, datagram).map(|(session, packet)| (None, session, packet))
+        } else {
+            self.check_hello(&hello, datagram).map(|(ticket, session, packet)| (Some(ticket), session, packet))
+        };
+        match checked {
             Ok((ticket, session, packet)) => {
                 // Anyone can fake an unencrypted session, so it doesn't block this one.
                 if let Some((old, _, closing)) = existing {
@@ -178,7 +197,7 @@ impl<'a> AuthHandler<'a> {
                 let id = self.udp.accept_hello(addr, session, &packet).await;
                 self.clients.create(id);
                 if let Some(client) = self.clients.get_mut(id) {
-                    client.hello_ticket = Some(ticket);
+                    client.hello_ticket = ticket;
                 }
             }
             Err(Refusal { app, label, reason }) => {
@@ -187,6 +206,31 @@ impl<'a> AuthHandler<'a> {
                 self.udp.refuse_hello(addr, &hello.random, reason).await;
             }
         }
+    }
+
+    /// A DIRECT: the session key sealed to this relay's long-term key. The
+    /// client authenticates inside it as usual (`AUTHENTICATE { app_id }`).
+    fn check_direct(&mut self, hello: &Hello<'_>, datagram: &[u8]) -> Result<(SecureSession, Vec<u8>), Refusal> {
+        let Some(direct_key) = &self.auth.direct_key else {
+            return Err(Refusal::new("", "direct_unsupported", secure::REFUSED_NO_KEY));
+        };
+        let invalid = || Refusal::new("", "direct_invalid", secure::REFUSED_DIRECT_INVALID);
+        let (key, sent_at) = direct_key.open(hello.ticket, &hello.random).ok_or_else(invalid)?;
+        let now = unix_now();
+        if (now - sent_at).abs() > DIRECT_CLOCK_SKEW_SECS {
+            return Err(Refusal::new("", "direct_clock", secure::REFUSED_DIRECT_INVALID));
+        }
+        let (session, packet) = SecureSession::accept(&key, hello, datagram).ok_or_else(invalid)?;
+        if self.clients.player_count() >= MAX_PLAYERS || self.udp.connection_manager.is_full() {
+            return Err(Refusal::new("", "full", secure::REFUSED_FULL));
+        }
+        // A copied DIRECT would start a second session with the same keys and
+        // counters. Each is accepted once while its clock is within reach.
+        let id = format!("direct:{}", secure::base64url_encode(&hello.random));
+        if !self.auth.direct_replay.first_use(&id, sent_at + DIRECT_CLOCK_SKEW_SECS) {
+            return Err(Refusal::new("", "direct_reused", secure::REFUSED_DIRECT_INVALID));
+        }
+        Ok((session, packet))
     }
 
     fn check_hello(&mut self, hello: &Hello<'_>, datagram: &[u8]) -> Result<(Ticket, SecureSession, Vec<u8>), Refusal> {

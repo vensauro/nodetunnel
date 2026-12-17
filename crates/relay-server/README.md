@@ -42,9 +42,11 @@ cargo run -p nodetunnel-ticket -- keygen
 cargo run -p nodetunnel-ticket -- sign --key env:SECRET --issuer lobby --relay <RELAY_ID> --app <app_id>
 ```
 
-With a [lobby](../lobby/README.md), connections made with tickets are encrypted. `REQUIRE_ENCRYPTION=true` ignores all other traffic, which also keeps packets from faked addresses from using up sessions. It needs `AUTH_MODES=ticket` and `HEARTBEAT_ENDPOINT`. Tickets made with `sign` carry no key, so they stop working with it.
+With a [lobby](../lobby/README.md), connections made with tickets are encrypted.
 
-`open` and `app_id` connections are not encrypted.
+Without a lobby, set `ENCRYPTION_KEY_FILE=/data/relay.key`. The relay makes a key there on first start (keep the file, and back it up: a new key means every player needs the new public key) and logs its public half: `players without a lobby can encrypt with relay key c8DQ…`. Players pass that to `connect_to_relay(address, app_id, relay_key)`, and their `open`/`app_id` connection is encrypted. Without the key file, or without the key on the player's side, those connections are not encrypted.
+
+`REQUIRE_ENCRYPTION=true` ignores all unencrypted traffic, which also keeps unencrypted packets from faked addresses from using up sessions. It needs `ENCRYPTION_KEY_FILE`, or `AUTH_MODES=ticket` and `HEARTBEAT_ENDPOINT`. Tickets made with `sign` carry no key, so they stop working with it. Anyone with the public key can still open sessions from faked addresses, up to 500 new connections per second, so the key doesn't stop that kind of flood; it stops reading and tampering.
 
 See [docs/design/player-auth.md](../../docs/design/player-auth.md).
 

@@ -16,10 +16,16 @@ pub struct Config {
     #[serde(default = "defaults::empty_list")]
     pub ticket_issuers: Vec<String>,
 
-    /// Ignore every unencrypted packet. Needs `ticket` as the only mode, and a
-    /// lobby that gets this relay's heartbeats.
+    /// Ignore every unencrypted packet. Needs `encryption_key_file`, or
+    /// `ticket` as the only mode and a lobby that gets this relay's heartbeats.
     #[serde(default)]
     pub require_encryption: bool,
+
+    /// File with this relay's long-term key, made on first start. With it,
+    /// players connecting without a lobby can encrypt: give them the public
+    /// key the relay logs at start. Empty: only lobby tickets encrypt.
+    #[serde(default = "defaults::empty_string")]
+    pub encryption_key_file: String,
 
     #[serde(default = "defaults::whitelist")]
     pub whitelist: Vec<String>,
@@ -150,10 +156,16 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
     }
 
     let modes = config.auth_settings()?.modes;
-    if config.require_encryption {
+    if config.require_encryption && !config.encryption_key_file.is_empty() {
+        if modes.ticket && config.heartbeat_endpoint.is_empty() {
+            return Err(ConfigError::Invalid(
+                "require_encryption with ticket mode needs heartbeat_endpoint: that is how the lobby gets this relay's key".into(),
+            ));
+        }
+    } else if config.require_encryption {
         if modes.accepts_app_id() || !modes.ticket {
             return Err(ConfigError::Invalid(
-                "require_encryption needs auth_modes=ticket: only tickets carry encryption keys".into(),
+                "require_encryption needs encryption_key_file, or auth_modes=ticket so lobby tickets carry the keys".into(),
             ));
         }
         if config.heartbeat_endpoint.is_empty() {
@@ -214,6 +226,7 @@ mod tests {
             banned_ips: defaults::empty_list(),
             ticket_issuers: defaults::empty_list(),
             require_encryption: false,
+            encryption_key_file: defaults::empty_string(),
             whitelist: defaults::whitelist(),
             allowed_versions: defaults::allowed_versions(),
             remote_whitelist_endpoint: defaults::empty_string(),
@@ -256,6 +269,17 @@ mod tests {
 
         config.heartbeat_endpoint = String::new();
         assert!(validate(&config).is_err(), "no lobby");
+    }
+
+    #[test]
+    fn requiring_encryption_with_a_key_file_allows_app_ids() {
+        let mut config = valid();
+        config.require_encryption = true;
+        config.encryption_key_file = "relay.key".into();
+        assert!(validate(&config).is_ok(), "app_id mode, encrypted with the relay's key");
+
+        config.auth_modes = vec!["ticket".into(), "app_id".into()];
+        assert!(validate(&config).is_err(), "tickets still need the lobby's heartbeats");
     }
 
     #[test]

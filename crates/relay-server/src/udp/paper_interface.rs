@@ -115,7 +115,7 @@ impl PaperInterface {
         }
 
         match kind {
-            secure::HELLO => {
+            secure::HELLO | secure::DIRECT => {
                 let now = Instant::now();
                 if Hello::parse(datagram).is_some() && self.hellos.would_fit(1, now) {
                     self.hellos.consume(1, now);

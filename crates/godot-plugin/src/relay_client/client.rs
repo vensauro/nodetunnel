@@ -20,6 +20,8 @@ fn refusal_message(reason: u8) -> &'static str {
         secure::REFUSED_USED => "Ticket was already used",
         secure::REFUSED_NO_TICKETS => "This relay does not accept tickets",
         secure::REFUSED_FULL => "Server is full",
+        secure::REFUSED_NO_KEY => "This relay has no encryption key; connect without relay_key",
+        secure::REFUSED_DIRECT_INVALID => "Wrong relay_key for this relay, or this computer's clock is off",
         _ => "The relay refused the connection",
     }
 }

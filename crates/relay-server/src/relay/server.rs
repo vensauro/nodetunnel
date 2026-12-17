@@ -133,6 +133,17 @@ fn rooms_fingerprint(rooms: &[HeartbeatRoom<'_>]) -> u64 {
 }
 
 impl RelayServer {
+    /// Lets players without a lobby encrypt, with the key from
+    /// `encryption_key_file`.
+    #[must_use]
+    pub fn with_direct_key(mut self, key: Option<nodetunnel_protocol::secure::DirectKey>) -> Self {
+        if let Some(key) = &key {
+            info!("players without a lobby can encrypt with relay key {}", key.public_key().to_text());
+        }
+        self.auth.direct_key = key;
+        self
+    }
+
     pub fn new(transport: PaperInterface, config: Config) -> Self {
         let http_client = reqwest::Client::builder()
             .timeout(WHITELIST_REQUEST_TIMEOUT)
@@ -178,8 +189,10 @@ impl RelayServer {
             auth: AuthState {
                 settings,
                 relay_key: RelayKey::generate().expect("the system has a random source"),
+                direct_key: None,
                 whitelist,
                 replay: ReplayCache::new(),
+                direct_replay: ReplayCache::new(),
                 banned_ips,
                 revoked: Revocations::new(),
             },
@@ -238,6 +251,7 @@ impl RelayServer {
                     self.join_limiter.prune(Instant::now());
                     self.auth.revoked.prune(Instant::now());
                     self.auth.replay.prune(unix_now());
+                    self.auth.direct_replay.prune(unix_now());
                     // TODO: remove magic numbers
                     for (client_id, reason) in self.udp.connection_manager.expired_sessions(SESSION_IDLE_TIMEOUT) {
                         let cause = if reason == SESSION_LIMIT_REASON { "session_limit" } else { "timeout" };
@@ -800,6 +814,91 @@ mod tests {
             client.send(&sealed).await;
             f.pump().await;
             assert!(client.packets().iter().any(|p| matches!(p, Packet::ConnectedToRoom { .. })));
+        }
+
+        /// A relay without a lobby: app IDs, encrypted with its long-term key.
+        async fn direct_fixture() -> (Fixture, secure::DirectPublicKey) {
+            let config: Config = toml::from_str(&format!(
+                "auth_modes = [\"app_id\"]\nwhitelist = [\"game\"]\nallowed_versions = [\"{PROTOCOL_VERSION}\"]"
+            )).unwrap();
+            let mut udp = PaperInterface::new("127.0.0.1:0".parse().unwrap(), TrafficLimits::from_config(&config)).await.unwrap();
+            udp.require_encryption = true;
+            let addr = udp.socket.local_addr().unwrap();
+            let key = secure::DirectKey::from_seed(&[5; 32]);
+            let public = key.public_key();
+            let (secret, _) = generate_keypair().unwrap();
+            let server = RelayServer::new(udp, config).with_direct_key(Some(key));
+            (Fixture { server, addr, signer: SigningKey::new("unused", &secret).unwrap() }, public)
+        }
+
+        fn direct_hello(client: &mut Client, public: &secure::DirectPublicKey, unix_time: i64) -> Vec<u8> {
+            let key = secure::random_key();
+            client.secure = SecureSession::client(&key);
+            let sealed = public.seal(&key, client.secure.random(), unix_time).unwrap();
+            let auth = Packet::Authenticate { app_id: "game".into(), version: PROTOCOL_VERSION.into() };
+            let packet = client.channel.encode(&auth.to_bytes(), PacketType::ReliableOrdered);
+            client.secure.seal_direct(&sealed, &packet)
+        }
+
+        fn now() -> i64 {
+            i64::try_from(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()).unwrap()
+        }
+
+        #[tokio::test]
+        async fn direct_hellos_encrypt_without_a_lobby() {
+            let (mut f, public) = direct_fixture().await;
+            let mut client = Client::new(&f, "", &[0; 32]).await;
+            let hello = direct_hello(&mut client, &public, now());
+            client.send(&hello).await;
+            client.send(&hello).await; // repeated before the answer: still one session
+            f.pump().await;
+            assert!(matches!(client.packets()[..], [Packet::ClientAuthenticated]));
+            assert_eq!(f.sessions(), 1);
+
+            let create = Packet::CreateRoom { is_public: false, metadata: "secret".into() };
+            let packet = client.channel.encode(&create.to_bytes(), PacketType::ReliableOrdered);
+            let sealed = client.secure.seal(&packet);
+            client.send(&sealed).await;
+            f.pump().await;
+            assert!(client.packets().iter().any(|p| matches!(p, Packet::ConnectedToRoom { .. })));
+
+            // A copy sent from another address is refused, not a second session.
+            let thief = Client::new(&f, "", &[0; 32]).await;
+            thief.send(&hello).await;
+            f.pump().await;
+            assert_eq!(f.sessions(), 1);
+            let refused = thief.datagrams();
+            assert_eq!(secure::parse_refused(&refused[0], client.secure.random()), Some(secure::REFUSED_DIRECT_INVALID));
+        }
+
+        #[tokio::test]
+        async fn direct_hellos_for_another_key_or_clock_are_refused() {
+            let (mut f, _) = direct_fixture().await;
+            let wrong = secure::DirectKey::from_seed(&[6; 32]).public_key();
+            let mut client = Client::new(&f, "", &[0; 32]).await;
+            let hello = direct_hello(&mut client, &wrong, now());
+            client.send(&hello).await;
+            f.pump().await;
+            assert_eq!(client.refusal(), Some(secure::REFUSED_DIRECT_INVALID));
+
+            let (mut f, public) = direct_fixture().await;
+            let mut late = Client::new(&f, "", &[0; 32]).await;
+            let hello = direct_hello(&mut late, &public, now() - 3600);
+            late.send(&hello).await;
+            f.pump().await;
+            assert_eq!(late.refusal(), Some(secure::REFUSED_DIRECT_INVALID));
+            assert_eq!(f.sessions(), 0);
+        }
+
+        #[tokio::test]
+        async fn direct_hellos_are_refused_by_a_relay_without_a_key() {
+            let mut f = Fixture::new(false).await;
+            let public = secure::DirectKey::from_seed(&[5; 32]).public_key();
+            let mut client = Client::new(&f, "", &[0; 32]).await;
+            let hello = direct_hello(&mut client, &public, now());
+            client.send(&hello).await;
+            f.pump().await;
+            assert_eq!(client.refusal(), Some(secure::REFUSED_NO_KEY));
         }
 
         #[tokio::test]

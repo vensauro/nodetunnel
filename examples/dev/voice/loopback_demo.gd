@@ -4,7 +4,7 @@ extends Control
 ## voice. Use headphones, or the speaker feeds back into the microphone.
 
 const OUTPUT_BUS := &"VoiceOut"
-const EFFECTS := ["None", "Radio", "Cave", "Monster", "Chipmunk"]
+const EFFECTS := ["None", "Radio", "Cave", "Underwater", "Monster", "Deep", "Chipmunk", "Ghost"]
 
 var loopback: NodeTunnelVoiceLoopback
 var input_meter := ProgressBar.new()
@@ -113,36 +113,5 @@ func _on_effect_selected(index: int) -> void:
 
 
 func _effect_chain(effect_name: String) -> Array[AudioEffect]:
-	var chain: Array[AudioEffect] = []
-	match effect_name:
-		"Radio":
-			var high := AudioEffectHighPassFilter.new()
-			high.cutoff_hz = 300
-			var low := AudioEffectLowPassFilter.new()
-			low.cutoff_hz = 3000
-			var dist := AudioEffectDistortion.new()
-			dist.mode = AudioEffectDistortion.MODE_LOFI
-			dist.drive = 0.4
-			chain.assign([high, low, dist])
-		"Cave":
-			var reverb := AudioEffectReverb.new()
-			reverb.room_size = 0.9
-			reverb.damping = 0.3
-			reverb.wet = 0.5
-			chain.assign([reverb])
-		"Monster":
-			var pitch := AudioEffectPitchShift.new()
-			pitch.pitch_scale = 0.6
-			pitch.oversampling = 8
-			var dist := AudioEffectDistortion.new()
-			dist.mode = AudioEffectDistortion.MODE_OVERDRIVE
-			dist.drive = 0.3
-			var reverb := AudioEffectReverb.new()
-			reverb.room_size = 0.8
-			reverb.wet = 0.3
-			chain.assign([pitch, dist, reverb])
-		"Chipmunk":
-			var pitch := AudioEffectPitchShift.new()
-			pitch.pitch_scale = 1.8
-			chain.assign([pitch])
-	return chain
+	# The addon's presets; see addons/nodetunnel/voice/nodetunnel_voice_effects.gd.
+	return NodeTunnelVoiceEffects.effects(StringName(effect_name.to_lower()))

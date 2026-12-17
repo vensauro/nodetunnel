@@ -2,17 +2,38 @@ use std::borrow::Cow;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
-use nodetunnel_protocol::secure::{self, SecureSession, SessionKey};
+use nodetunnel_protocol::secure::{self, DirectPublicKey, SecureSession, SessionKey};
 use paperudp::channel::DecodeResult;
 use paperudp::packet::PacketType;
 use crate::transport::common::Channel;
 
 /// Encryption of one connection. See `nodetunnel_protocol::secure`.
-struct Encryption {
+pub struct Encryption {
     session: SecureSession,
+    /// A lobby ticket, or for DIRECT the session key sealed to the relay.
     ticket: Vec<u8>,
+    direct: bool,
     /// Until the relay answers, every datagram carries the ticket.
     answered: bool,
+}
+
+impl Encryption {
+    /// With a lobby's ticket and the session key that came with it.
+    pub fn ticket(ticket: Vec<u8>, key: &SessionKey) -> Self {
+        Self { session: SecureSession::client(key), ticket, direct: false, answered: false }
+    }
+
+    /// Without a lobby: a new session key, sealed to the relay's long-term key.
+    /// `None` only for a key `DirectPublicKey::parse` would have refused.
+    pub fn direct(relay: &DirectPublicKey) -> Option<Self> {
+        let key = secure::random_key();
+        let session = SecureSession::client(&key);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let ticket = relay.seal(&key, session.random(), now)?;
+        Some(Self { session, ticket, direct: true, answered: false })
+    }
 }
 
 pub struct ClientTransport {
@@ -37,8 +58,7 @@ pub enum ClientEvent {
 }
 
 impl ClientTransport {
-    /// `encryption` is a ticket and its session key.
-    pub fn new(server_addr: SocketAddr, encryption: Option<(Vec<u8>, SessionKey)>) -> Result<Self, std::io::Error> {
+    pub fn new(server_addr: SocketAddr, encryption: Option<Encryption>) -> Result<Self, std::io::Error> {
         let socket = UdpSocket::bind("0.0.0.0:0")?;
         socket.set_nonblocking(true)?;
 
@@ -50,11 +70,7 @@ impl ClientTransport {
             pending_sends: Vec::new(),
             last_resend_check: Instant::now(),
             connected: true,
-            encryption: encryption.map(|(ticket, key)| Encryption {
-                session: SecureSession::client(&key),
-                ticket,
-                answered: false,
-            }),
+            encryption,
             refused: false,
         })
     }
@@ -158,6 +174,7 @@ impl ClientTransport {
         }
         let packet = match &mut self.encryption {
             Some(e) if e.answered => e.session.seal(&packet),
+            Some(e) if e.direct => e.session.seal_direct(&e.ticket, &packet),
             Some(e) => e.session.seal_hello(&e.ticket, &packet),
             None => packet,
         };

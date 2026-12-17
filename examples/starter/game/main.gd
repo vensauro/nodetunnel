@@ -28,6 +28,10 @@ func _ready() -> void:
 	multiplayer.peer_connected.connect(_spawn_player)
 	multiplayer.peer_disconnected.connect(_despawn_player)
 	hud.hide()
+	# Voice settings in the room panel too, above Leave.
+	var voice := VoiceSettings.new()
+	%Leave.add_sibling(voice)
+	%Leave.get_parent().move_child(voice, %Leave.get_index())
 
 
 func _on_room_joined() -> void:

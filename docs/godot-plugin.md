@@ -65,6 +65,12 @@ func _ready() -> void:
 ```
 *Note: which app IDs a relay accepts is up to whoever runs it: any in `open` mode, a list in `app_id` mode, and none in `ticket` mode, which needs a lobby (below). See [crates/relay-server](../crates/relay-server/README.md).*
 
+To encrypt without a lobby, pass the relay's public key as a third argument. A relay started with `ENCRYPTION_KEY_FILE` logs it ("relay key …"); whoever runs the relay hands it out with the address, like a server password that isn't secret:
+```python
+peer.connect_to_relay("relay.example.com:8080", "my_app_id", "c8DQqwUYPbh_mvOGt3LcSbc41qtcFGm7AvsrHtUhI2M")
+```
+Then nobody on the network can read or change the game's traffic or voice, and nobody can pretend to be that relay. With a wrong key, or a computer clock more than 5 minutes off, the connection is refused with an `error`.
+
 
 ### Hosting a Room
 After authenticating with the relay server, you may then host a room. Doing so is easy:
@@ -167,7 +173,7 @@ if not await lobby.login_steam():
 ```
 With another Steam library, make a Web API ticket for `lobby.steam_identity()` and pass it to `lobby.login_steam_ticket(ticket)`.
 
-The `session_key` encrypts everything between the player and the relay, including voice and chat sent through it. The relay itself still reads the traffic, as it has to route it. `connect_to_relay` is not encrypted.
+The `session_key` encrypts everything between the player and the relay, including voice and chat sent through it. The relay itself still reads the traffic, as it has to route it. `connect_to_relay` is encrypted only with a relay key (above).
 
 Tickets work once and expire after about a minute, so ask the lobby for a new one each time you connect. A lobby is never required: `connect_to_relay` keeps working with relays in `open` or `app_id` mode, for LAN and self-hosted play. Consider offering players "Official servers / Custom relay / LAN".
 
@@ -190,10 +196,69 @@ finds the peer through `multiplayer.multiplayer_peer`:
 $Head/NodeTunnelVoiceSpeaker3D.peer_id = player_peer_id
 ```
 
-Put effects on a speaker's bus to change how that player sounds (radio,
-monster, cave). `peer.is_peer_talking(id)` tells you who is talking, and
-`peer.get_voice_stats()` gives bitrate and, per player, frames played,
-recovered and concealed.
+**When the microphone is sent** is set by `peer.voice_mode`:
+
+| Mode | Sends | Game code |
+|---|---|---|
+| `VOICE_ACTIVITY` (default) | while the player speaks | maybe a sensitivity slider for `voice_activity_threshold` |
+| `VOICE_MANUAL` | while `voice_transmit` is true | the push-to-talk key |
+| `VOICE_ALWAYS` | all the time (Opus still skips silence) | nothing |
+
+```gdscript
+peer.voice_mode = NodeTunnelPeer.VOICE_MANUAL
+func _process(_delta):
+    peer.voice_transmit = Input.is_action_pressed("talk")
+```
+
+Voice activity measures the background noise all the time, so a fan or
+traffic doesn't keep it open; speech must be louder than both the threshold
+and the noise. It keeps sending 300 ms after the last word, push to talk
+200 ms after the key is released, and both send the 40 ms before they opened,
+so first and last syllables aren't cut. The last packet fades out.
+
+**Who is talking:** `peer_started_talking(id)` and `peer_stopped_talking(id)`
+fire for every player, this one included (with its own ID, while its
+microphone is sent). `peer.is_peer_talking(id)` asks the same. Other
+players count as talking while their packets arrive.
+
+**Effects:** each speaker plays on a bus, so effects on it change how that
+player sounds. `NodeTunnelVoiceEffects` (GDScript, in the addon) has
+presets built from Godot's own effects (radio, cave, underwater, monster,
+deep, chipmunk, ghost) and gives each speaker its own bus:
+
+```gdscript
+NodeTunnelVoiceEffects.apply($Head/Voice, [&"monster"])
+NodeTunnelVoiceEffects.apply($Head/Voice, [&"monster", &"cave"])  # stacked
+NodeTunnelVoiceEffects.apply($Head/Voice, [])                     # none
+```
+
+Which player gets which effect is game state: send it with an RPC like any
+other, and apply it on every machine. NodeTunnel doesn't send it.
+
+**Proximity:** a `NodeTunnelVoiceSpeaker3D` on a player's head is an
+`AudioStreamPlayer3D`, so voices already get quieter with distance and come
+from the right side. Set `unit_size` (how fast it fades) and `max_distance`
+(silent beyond), and put an `AudioListener3D` on the local player's head,
+or Godot listens from the camera. Effects that depend on where a player
+stands (a cave, underwater) can be decided on every machine from the
+positions the game already syncs; nothing extra is sent. Everyone still
+receives every voice: the relay doesn't cull by distance.
+
+**Microphone:** Godot picks it: `AudioServer.get_input_device_list()` and
+`AudioServer.input_device`. To mute someone for yourself, lower or free
+their speaker; to deafen, mute the speakers' bus.
+
+`peer.get_voice_stats()` gives what this player sent (`sent`, `gated`,
+`kbps`, `input_level`, `noise_floor`, `transmitting`) and, per other player,
+frames played, recovered and concealed. The examples' starter kit shows all
+of this in a game: push to talk on V, a settings panel, effects per player,
+and names that light up while talking.
+
+Voice runs on the game's main thread, in `poll()`. It's cheap (measured
+in release builds: 6.6 ms of encoding per second of speech, and 1.6 ms of
+decoding per second for each player heard; for 16 players under 1 ms per
+frame at 60 fps). While the game freezes, as when loading a level, voice
+pauses too.
 
 How it works: the microphone is encoded with Opus (20 ms frames, about
 24 kbit/s) and sent unreliably to the relay, which forwards it to everyone
@@ -203,7 +268,7 @@ next packet's error-correction data when it arrives, or concealed when it
 doesn't. Needs a relay that allows protocol `1.3.0_beta`.
 
 Set `peer.voice_test_tone = true` to send a 440 Hz tone instead of the
-microphone. Voice is sent from the game's main thread for now.
+microphone.
 
 ### Voice Loopback
 
